@@ -40,7 +40,7 @@ the client, through the server, to the browser.
   each file's size and SHA-256. A download is refused if it would leave the
   disk without the reserve set in `config.env`.
 - The first install also fetches llama.cpp. The release (currently
-  `b12110`) and the hashes of its CPU, CUDA 12, CUDA 13 and Vulkan builds
+  `b12843`) and the hashes of its CPU, CUDA 12, CUDA 13 and Vulkan builds
   are pinned in the client (`client/runtime-pins.json`, compiled in), so
   the server can't make a client run a different executable. It can only
   choose among those builds.

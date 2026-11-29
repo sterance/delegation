@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "backend": "llama_cpp",
-  "version": "b12110",
+  "version": "b12843",
   "variants": [
     {
       "os": "linux",
@@ -10,9 +10,9 @@
       "requires": {},
       "archives": [
         {
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-ubuntu-x64.tar.gz",
-          "sha256": "368227edcc229be5f9bed16a2223d79b5e41d0ac2e19bcf5825e82291c060e55",
-          "size_bytes": 23051958,
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12843/llama-b12843-bin-ubuntu-x64.tar.gz",
+          "sha256": "742c6c06c363a6f58812d3bef9862a98d3c204ee167cc22edfaa9b1b9e9d386f",
+          "size_bytes": 23590717,
           "format": "tar_gz"
         }
       ]
@@ -26,15 +26,15 @@
       },
       "archives": [
         {
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-ubuntu-cuda-12.8-x64.tar.gz",
-          "sha256": "4af1e1da23661db4a5b84b29aae16ebc053df689c5b8b1427c4670f2c6406d8c",
-          "size_bytes": 187314621,
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12843/llama-b12843-bin-ubuntu-cuda-12.8-x64.tar.gz",
+          "sha256": "833c30427496d0f74c4807ab9fbf2d14a2f9a47e8756d74bdcba2b6cc897d965",
+          "size_bytes": 227460747,
           "format": "tar_gz"
         },
         {
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12110/cudart-llama-b12110-bin-ubuntu-cuda-12.8-x64.tar.gz",
-          "sha256": "6f1d562086d84ae85df880d3711079ec225602b51d530608e5001600625067dd",
-          "size_bytes": 594371477,
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12843/cudart-llama-b12843-bin-ubuntu-cuda-12.8-x64.tar.gz",
+          "sha256": "c1f04dfa967c928b2e304a877c81652cc9a5311243d94125452cc7881ce65d6f",
+          "size_bytes": 594378838,
           "format": "tar_gz"
         }
       ]
@@ -68,9 +68,9 @@
       "requires": {},
       "archives": [
         {
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-ubuntu-vulkan-x64.tar.gz",
-          "sha256": "a5d741940956ec62e8783aee7e5a4c7c761af867d6f027c3277a51e1a3ac59b0",
-          "size_bytes": 35858360,
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12843/llama-b12843-bin-ubuntu-vulkan-x64.tar.gz",
+          "sha256": "b33a0a9de135c41e980dc9d4247dc4e556d98578b6eb9bbd5e72fa8bb3903252",
+          "size_bytes": 37393580,
           "format": "tar_gz"
         }
       ]
@@ -82,9 +82,9 @@
       "requires": {},
       "archives": [
         {
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-ubuntu-arm64.tar.gz",
-          "sha256": "4758b51335e37b4346251f2687d64841ff1c07ecb27fc46323945bb2ec9c44d2",
-          "size_bytes": 18723578,
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12843/llama-b12843-bin-ubuntu-arm64.tar.gz",
+          "sha256": "4ace35cde990a8b8543097a7c8264d6cc3af520b6699414d8283738fd9ad1999",
+          "size_bytes": 19133081,
           "format": "tar_gz"
         }
       ]
@@ -118,9 +118,9 @@
       "requires": {},
       "archives": [
         {
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-ubuntu-vulkan-arm64.tar.gz",
-          "sha256": "1c68bf23d35230cc607e3d30f8d447d21fef500d9fa8d65e15520dfa3619ad73",
-          "size_bytes": 29168359,
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12843/llama-b12843-bin-ubuntu-vulkan-arm64.tar.gz",
+          "sha256": "29b4f4e9f71cf6d494bd334ef07894fb4e9a718da0f2c2784bb9f355ef5589f1",
+          "size_bytes": 30280977,
           "format": "tar_gz"
         }
       ]
@@ -132,9 +132,9 @@
       "requires": {},
       "archives": [
         {
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-win-cpu-x64.zip",
-          "sha256": "98901e327c252875accaf2d1bf364e10e868843b0b63468baad1aa945cdc5da2",
-          "size_bytes": 24708445,
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12843/llama-b12843-bin-win-cpu-x64.zip",
+          "sha256": "53cc9a5e7a796398a86b0665ff07a360735ad070ee13e4fdd69f68950ff1b44c",
+          "size_bytes": 25413702,
           "format": "zip"
         }
       ]
@@ -148,13 +148,13 @@
       },
       "archives": [
         {
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-win-cuda-12.4-x64.zip",
-          "sha256": "1ce755bc3a061889234048f88e33328e17971eaad73c4666cfeb26026b317fee",
-          "size_bytes": 287014657,
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12843/llama-b12843-bin-win-cuda-12.4-x64.zip",
+          "sha256": "6acae41f998f7a30f173a8c4dbe2a5bbd2341af04474106090754cfc703df43c",
+          "size_bytes": 371649992,
           "format": "zip"
         },
         {
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12110/cudart-llama-bin-win-cuda-12.4-x64.zip",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12843/cudart-llama-bin-win-cuda-12.4-x64.zip",
           "sha256": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6",
           "size_bytes": 391443627,
           "format": "zip"
@@ -190,9 +190,9 @@
       "requires": {},
       "archives": [
         {
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-win-vulkan-x64.zip",
-          "sha256": "9732a5e48887ca54d0bfe4af4324dc85fd56cd8cda19b52df3542fa6ebe6874f",
-          "size_bytes": 37661146,
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12843/llama-b12843-bin-win-vulkan-x64.zip",
+          "sha256": "36c21a6f74695b573a9099cc78073d2b880e01c71faf43414c2bc3c1dea90826",
+          "size_bytes": 39399534,
           "format": "zip"
         }
       ]
