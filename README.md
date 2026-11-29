@@ -95,17 +95,22 @@ connect. Rust is pinned in `rust-toolchain.toml` (1.99.1).
 ## Running the server
 
 Copy `config.env.example` to `config.env` and set at least
-`PUBLIC_ORIGIN`. Every key is optional and documented in the example file.
-Unless every request reaches the server through Cloudflare, also set
-`TRUST_CF_CONNECTING_IP=false`. Otherwise anyone can forge the header the
-rate limits rely on.
+`PUBLIC_ORIGIN`, the server's URL as browsers see it: it won't start without
+one. Every other key is optional and documented in the example file. If every
+request reaches the server through Cloudflare, also set
+`TRUST_CF_CONNECTING_IP=true`, so the rate limits see visitors' real
+addresses; anywhere else leave it off, or anyone could forge the header they
+rely on.
 
 **Docker:**
 
 ```sh
-docker build -f server/Dockerfile -t delegation-server .
-docker run -d -p 7070:7070 --env-file config.env -v delegation-data:/app/data delegation-server
+docker run -d -p 7070:7070 --env-file config.env -v delegation-data:/app/data ghcr.io/sterance/delegation:latest
 ```
+
+`latest` is the newest build of `main` that deployed healthily, for x86-64 and
+64-bit ARM. To build it
+from a checkout instead: `docker build --target server -t delegation-server .`
 
 **Natively** (needs Rust; Node only to build the dashboard):
 
@@ -137,8 +142,12 @@ cd client
 DELEGATION_SERVER=https://your.server PAIRING_CODE=ABCD1234 docker compose up -d
 ```
 
+This pulls the published client image (`ghcr.io/sterance/delegation-client`,
+the newest build of `main` that passed CI, for x86-64 and 64-bit ARM); `docker compose pull` updates it,
+and `up -d --build` builds it from your checkout instead.
+
 Add `-f docker-compose.gpu.yml` (NVIDIA, needs the NVIDIA Container
-Toolkit) or `-f docker-compose.amd.yml` (AMD/Intel, builds the image with
+Toolkit) or `-f docker-compose.amd.yml` (AMD/Intel, builds the image locally with
 the Vulkan loader and Mesa's drivers) to report and use GPUs. Without
 either, models run on the CPU. Its identity and models live in Docker
 volumes, so they survive `down` and `up`.

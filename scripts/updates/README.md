@@ -14,8 +14,8 @@ one: nothing merges automatically.**
 | npm packages | `frontend/package-lock.json` | Dependabot (`npm`), minor and patch grouped |
 | GitHub Actions | `.github/workflows/*.yml` (third-party actions by commit SHA) | Dependabot (`github-actions`) |
 | llama.cpp builds | `client/runtime-pins.json` (URLs, SHA-256, sizes) | custom check `llama-cpp` (`scripts/updates/llama_cpp.py`) → PR on `updates/llama-cpp` |
-| Rust toolchain | `rust-toolchain.toml`; `rust-version` in `client/`, `server/`, `protocol/` `Cargo.toml`; `rust:<v>-slim-…` in `client/Dockerfile` and `server/Dockerfile`; `README.md` | `rust-toolchain` check → PR on `updates/rust` |
-| Node.js (LTS major) | `frontend/.nvmrc`; `node:<n>-alpine` in `server/Dockerfile` | `node-lts` check → PR on `updates/nodejs` |
+| Rust toolchain | `rust-toolchain.toml`; `rust-version` in `client/`, `server/`, `protocol/` `Cargo.toml`; `rust:<v>-slim-…` in `Dockerfile`; `README.md` | `rust-toolchain` check → PR on `updates/rust` |
+| Node.js (LTS major) | `frontend/.nvmrc`; `node:<n>-alpine` in `Dockerfile` | `node-lts` check → PR on `updates/nodejs` |
 | Inno Setup | `installer/inno-setup-version` | `chocolatey` check → PR on `updates/inno-setup` |
 | Debian base image | `debian:<codename>-slim`, and the Rust images' `-<codename>` suffix | `debian-stable` check → **issue** |
 

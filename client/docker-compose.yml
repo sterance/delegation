@@ -1,14 +1,19 @@
 services:
   delegation-client:
+    # The image CI publishes from main. `docker compose pull` updates it;
+    # `up --build` builds it from this checkout instead.
+    image: ghcr.io/sterance/delegation-client:latest
     build:
       context: ..
-      dockerfile: client/Dockerfile
+      dockerfile: Dockerfile
+      target: client
     restart: unless-stopped
     # No config.env here: the server sends its timings when the client
     # connects (see config.env.example). For GPU metrics on an NVIDIA host,
     # add docker-compose.gpu.yml.
     environment:
-      DELEGATION_SERVER: ${DELEGATION_SERVER:-https://llm.smith-c.com}
+      # Required: the server to join, e.g. https://delegation.example.com
+      DELEGATION_SERVER: ${DELEGATION_SERVER:?set DELEGATION_SERVER to your server's URL}
       PAIRING_CODE: ${PAIRING_CODE:-}
       # Read the host's mount table, disks and OS name from /hostfs
       # instead of the container's own.

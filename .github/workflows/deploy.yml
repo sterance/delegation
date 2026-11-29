@@ -1,9 +1,11 @@
 # Managed by onboard-repo.sh — pipeline logic lives in sterance/infra
 name: deploy
-# Pushes to main reach this through ci.yml's deploy job, after CI passes.
-# A manual run deploys straight away, without waiting for CI.
+# Pushes to main reach this through ci.yml's deploy job, after CI passes, with the image
+# CI built. A manual run builds the image and deploys straight away, without waiting for CI.
 on:
   workflow_call:
+    inputs:
+      image: { type: string, default: "" }
   workflow_dispatch:
 permissions: { contents: read, packages: write, id-token: write }
 jobs:
@@ -13,7 +15,9 @@ jobs:
       bao_addr: ${{ vars.BAO_ADDR }}
       target: ${{ vars.DEPLOY_TARGET }}
       port: "7070"
-      dockerfile: "server/Dockerfile"
+      dockerfile: "Dockerfile"
+      build_target: "server"
       data_dir: "/app/data"
       subdomain: "llm"
       health_path: "/api/health"
+      image: ${{ inputs.image }}

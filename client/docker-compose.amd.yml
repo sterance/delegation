@@ -1,12 +1,16 @@
 # AMD (and Intel) GPUs: in the hardware report, and for inference with the
 # pinned Vulkan build of llama.cpp.
 #   docker compose -f docker-compose.yml -f docker-compose.amd.yml up -d --build
-# Builds the image's `vulkan` stage (the Vulkan loader and Mesa's drivers,
+# Builds the Dockerfile's `vulkan` stage (the Vulkan loader and Mesa's drivers,
 # which the default image leaves out for size) and passes the DRM device
 # nodes through, which Vulkan uses. /dev/kfd is for ROCm, later.
 # The client finds GPUs through /sys/class/drm either way.
 services:
   delegation-client:
+    # Not published: built here, under its own name so it never replaces the
+    # published image.
+    image: delegation-client:vulkan
+    pull_policy: build
     build:
       target: vulkan
     devices:

@@ -20,6 +20,10 @@ permissions:
 jobs:
   rust:
     runs-on: ubuntu-latest
+    env:
+      # Line numbers in backtraces without full debug info: a smaller cache
+      # and faster links. Release builds are unaffected.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
       # The version in rust-toolchain.toml, which the weekly dependency
@@ -31,7 +35,11 @@ jobs:
         with:
           toolchain: ${{ steps.toolchain.outputs.version }}
           components: rustfmt, clippy
+      # PRs restore main's cache but don't save their own copy (the Docker
+      # layer caches need room in the repository's 10 GB too).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
@@ -45,7 +53,7 @@ jobs:
       - uses: actions/checkout@v7
       # Node only builds the frontend (dev and CI): the server serves the
       # built files and the client never needs it. The major version is in
-      # frontend/.nvmrc (the same as server/Dockerfile's image).
+      # frontend/.nvmrc (the same as the Dockerfile's node image).
       - uses: actions/setup-node@v7
         with:
           node-version-file: frontend/.nvmrc
@@ -63,14 +71,24 @@ jobs:
       - uses: actions/checkout@v7
       - run: python3 -m unittest discover -s scripts/updates -v
 
+  # Both images, from the one Dockerfile in one job (infra's build-image.yml),
+  # so the Rust dependencies compile at most once and stay cached until
+  # Cargo.lock changes. They're still separate images: on pushes to main the
+  # server goes to ghcr.io/sterance/delegation and the client to
+  # ghcr.io/sterance/delegation-client, tagged with the commit. The deploy job
+  # below deploys that same server image instead of building it again.
+  # amd64 and arm64 build in parallel on native runners and are pushed as one
+  # multi-platform image each, so `docker pull` works on x86 and ARM machines
+  # (a Raspberry Pi, an ARM VPS, Apple Silicon) alike.
   docker:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Build client image
-        run: docker build -f client/Dockerfile -t delegation-client .
-      - name: Build server image
-        run: docker build -f server/Dockerfile -t delegation-server .
+    uses: sterance/infra/.github/workflows/build-image.yml@main
+    permissions: { contents: read, packages: write }
+    with:
+      dockerfile: Dockerfile
+      target: server
+      extra_targets: client
+      platform: linux/amd64,linux/arm64
+      push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
   # Builds the tray app and installer for PRs and pushes to main; on pushes
   # to main it also signs them (as the WINDOWS_SIGNING variable says, see
@@ -96,5 +114,23 @@ jobs:
     needs: [rust, frontend, docker]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/deploy.yml
+    with: { image: "${{ needs.docker.outputs.image }}" }
     permissions: { contents: read, packages: write, id-token: write }
     secrets: inherit
+
+  # `latest`, what people pull, only moves to images that passed: the
+  # client's once every check here passes, the server's once it's deployed
+  # and healthy. Nothing is rebuilt (infra's retag-image.yml).
+  latest-client:
+    needs: [rust, frontend, docker]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: sterance/infra/.github/workflows/retag-image.yml@main
+    permissions: { packages: write }
+    with: { images: "${{ fromJSON(needs.docker.outputs.images).client }}" }
+
+  latest-server:
+    needs: [docker, deploy]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: sterance/infra/.github/workflows/retag-image.yml@main
+    permissions: { packages: write }
+    with: { images: "${{ needs.docker.outputs.image }}" }

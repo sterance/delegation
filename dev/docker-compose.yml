@@ -9,7 +9,8 @@ services:
   server:
     build:
       context: ..
-      dockerfile: server/Dockerfile
+      dockerfile: Dockerfile
+      target: server
     # Every setting, including the ones pushed to clients (see
     # config.env.example). Optional: without it the server uses its defaults.
     env_file:
@@ -51,7 +52,8 @@ services:
   client:
     build:
       context: ..
-      dockerfile: client/Dockerfile
+      dockerfile: Dockerfile
+      target: client
     # No env_file: the client takes its timings from the server's welcome.
     profiles: ["client"] # started by dev.sh after a pairing code exists
     depends_on:
