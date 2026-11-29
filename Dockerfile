@@ -45,9 +45,24 @@ RUN cargo chef prepare --recipe-path recipe.json
 
 # The dependencies of the whole workspace, then both binaries in one run.
 # --locked: the images get exactly the versions CI tested.
+#
+# The layer cache skips this layer until Cargo.lock or a Cargo.toml changes;
+# when one does, the cache mount keeps target/ from the last time (CI saves
+# and restores it: cache_mounts in ci.yml), so a bump recompiles only the
+# crates it changed, not all ~500. The compiled output has to be in the layer
+# for the next RUN, so it's copied in from the mount and back out. A new Rust
+# version recompiles everything anyway, so then (stamp differs) it starts
+# empty, which also drops the old dependency versions that build up.
 FROM chef AS builder
 COPY --from=planner /build/recipe.json recipe.json
-RUN cargo chef cook --release --locked --workspace --recipe-path recipe.json
+RUN --mount=type=cache,id=cargo-target,target=/cache/target,sharing=locked \
+    set -eu; \
+    stamp="$(rustc -vV | sha256sum)"; \
+    if [ "$(cat /cache/target/.rustc 2>/dev/null)" = "$stamp" ]; then cp -a /cache/target/. target/; fi; \
+    cargo chef cook --release --locked --workspace --recipe-path recipe.json; \
+    find /cache/target -mindepth 1 -delete; \
+    cp -a target/. /cache/target/; \
+    echo "$stamp" > /cache/target/.rustc
 COPY Cargo.toml Cargo.lock ./
 COPY protocol ./protocol
 COPY server ./server

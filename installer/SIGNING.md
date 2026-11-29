@@ -23,10 +23,14 @@ On a push to `main`, `.github/workflows/windows.yml`:
 2. builds the Inno Setup installer around the **signed** exe
 3. signs the installer
 4. checks both signatures with `Get-AuthenticodeSignature`, and fails unless they're `Valid`
-5. publishes both (the portable exe is the signed tray exe). Self-signed
-   releases also include the public certificate,
+5. hands both to `ci.yml`'s `release` job, which publishes them once every
+   other check of that commit has passed (the portable exe is the signed tray
+   exe). Self-signed releases also include the public certificate,
    `DelegationTray-signing-certificate.cer`, and the release notes give its
    thumbprint.
+
+Signing runs alongside the other checks rather than after them, so a commit
+that then fails a check is signed but never published.
 
 PR builds and manual runs are never signed. The uninstaller that Inno Setup
 writes at install time isn't signed (see the note in `delegation.iss`).

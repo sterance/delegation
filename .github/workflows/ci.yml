@@ -1,7 +1,9 @@
-# Tests every PR and every push to main. The Windows build and the server
-# deploy run as the last jobs of this same workflow (they're reusable
-# workflows called below), so neither starts unless every check here
-# passes, and a push to main shows up as one run instead of three.
+# Tests every PR and every push to main, and builds what gets published: the
+# Docker images and the Windows tray app. Everything that only builds or tests
+# starts at once and runs side by side; only the jobs with side effects (the
+# GitHub Release, the server deploy, moving `latest`) wait, and they wait for
+# every check, so nothing that failed one is published. A push to main shows
+# up as one run.
 #
 # Pushes to other branches don't run CI on their own: open a PR. Otherwise
 # a PR from a branch in this repo would get two runs of the same commit,
@@ -89,24 +91,81 @@ jobs:
       extra_targets: client
       platform: linux/amd64,linux/arm64
       push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      # The Dockerfile's compiled dependencies, kept between runs so a
+      # Cargo.lock change recompiles only the crates it changed (see the
+      # builder stage). Only restored when these files changed.
+      cache_mounts: cargo-target=/cache/target
+      cache_mounts_key: |
+        Cargo.lock
+        **/Cargo.toml
+        Dockerfile
 
-  # Builds the tray app and installer for PRs and pushes to main; on pushes
-  # to main it also signs them (as the WINDOWS_SIGNING variable says, see
-  # installer/SIGNING.md) and publishes a GitHub Release, which needs
-  # contents: write. actions: read lets SignPath fetch the unsigned files
+  # Tests and builds the tray app and installer for PRs and pushes to main,
+  # alongside the other checks; on pushes to main it also signs them (as the
+  # WINDOWS_SIGNING variable says, see installer/SIGNING.md). The release job
+  # below publishes them. actions: read lets SignPath fetch the unsigned files
   # from the run.
   windows:
-    needs: [rust, frontend, docker]
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     uses: ./.github/workflows/windows.yml
     permissions:
-      contents: write
+      contents: read
       actions: read
     # Only the signing secrets; the build never sees other secrets.
     secrets:
       SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
       SELF_SIGN_PFX_BASE64: ${{ secrets.SELF_SIGN_PFX_BASE64 }}
       SELF_SIGN_PFX_PASSWORD: ${{ secrets.SELF_SIGN_PFX_PASSWORD }}
+
+  # The tray app and installer the windows job built, as a GitHub Release
+  # (tag v0.1.0.<run number>, marked latest), once every check has passed.
+  release:
+    needs: [rust, frontend, docker, windows]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      # Same run, so the same number as the windows job's APP_VERSION.
+      VERSION: 0.1.0.${{ github.run_number }}
+      SIGNING: ${{ needs.windows.outputs.signing }}
+      THUMBPRINT: ${{ needs.windows.outputs.thumbprint }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: DelegationTray-*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # A re-run keeps the same run_number, so the release may already
+        # exist: then replace its files instead of failing on the tag.
+        run: |
+          policy="Code signing policy: https://github.com/$GITHUB_REPOSITORY#code-signing-policy"
+          case "$SIGNING" in
+            signpath)
+              signing="Free code signing provided by SignPath.io, certificate by SignPath Foundation. $policy" ;;
+            self-signed)
+              signing="Signed with the project's self-signed certificate (SHA-1 thumbprint $THUMBPRINT, included as DelegationTray-signing-certificate.cer). Windows doesn't trust it by default, so SmartScreen still warns (More info, then Run anyway). $policy" ;;
+            *)
+              signing="Not code signed: SmartScreen will warn (More info, then Run anyway)." ;;
+          esac
+          # The certificate is only there for self-signed releases.
+          shopt -s nullglob
+          files=(dist/*.exe dist/*.cer)
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "v$VERSION" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --latest
+          else
+            gh release create "v$VERSION" "${files[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Delegation tray $VERSION" \
+              --notes "Windows tray client built from $GITHUB_SHA. Install with DelegationTray-Setup-$VERSION.exe, or run the portable exe without installing. $signing" \
+              --latest
+          fi
 
   # A called workflow can't have more permissions than its caller grants,
   # so these match deploy.yml's.
