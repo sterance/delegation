@@ -37,13 +37,33 @@ const STATUS_COLOR: Record<MessageStatus, 'default' | 'info' | 'success' | 'erro
 
 const KIND_LABEL: Record<Job['kind'], string> = { chat_reply: 'Chat reply' }
 
-/** "1. alice-pc: lost" for each attempt, oldest first. */
-function attemptText(attempt: JobAttempt): string {
-  return `${attempt.number}. ${attempt.client_label}: ${(attempt.outcome ?? 'running').replace('_', ' ')}`
+/** "1. alice-pc (qwen2.5-7b…): lost" for each attempt, oldest first. */
+function attemptText(attempt: JobAttempt, auto: boolean): string {
+  // An Auto job may run on a different model each attempt.
+  const where = auto ? `${attempt.client_label} (${attempt.model})` : attempt.client_label
+  return `${attempt.number}. ${where}: ${(attempt.outcome ?? 'running').replace('_', ' ')}`
+}
+
+/** The model an Auto job ran on last: its newest attempt's. */
+function autoModel(job: Job): string | null {
+  return job.history.length > 0 ? job.history[job.history.length - 1].model : null
+}
+
+function targetText(job: Job): string {
+  switch (job.target.kind) {
+    case 'auto': {
+      const model = autoModel(job)
+      return model ? `Auto → ${model}` : 'Auto'
+    }
+    case 'pool':
+      return 'Any client'
+    case 'client':
+      return job.target.client_label ?? 'A deleted client'
+  }
 }
 
 function JobRow({ job, showOwner }: { job: Job; showOwner: boolean }) {
-  const target = job.target.kind === 'pool' ? 'Any client' : (job.target.client_label ?? 'A deleted client')
+  const target = targetText(job)
   return (
     <TableRow hover>
       <TableCell>{KIND_LABEL[job.kind] ?? job.kind}</TableCell>
@@ -53,7 +73,7 @@ function JobRow({ job, showOwner }: { job: Job; showOwner: boolean }) {
           <Chip size="small" label={job.status} color={STATUS_COLOR[job.status]} variant="outlined" />
         </Tooltip>
       </TableCell>
-      <TableCell>{job.model}</TableCell>
+      <TableCell>{job.model ?? autoModel(job) ?? '—'}</TableCell>
       <TableCell>{target}</TableCell>
       <TableCell align="right">
         {job.attempts} of {job.max_attempts}
@@ -69,7 +89,7 @@ function JobRow({ job, showOwner }: { job: Job; showOwner: boolean }) {
           job.history.map((attempt) => (
             <Tooltip key={attempt.id} title={attempt.error ?? ''} placement="left">
               <Typography variant="body2" noWrap>
-                {attemptText(attempt)}
+                {attemptText(attempt, job.target.kind === 'auto')}
               </Typography>
             </Tooltip>
           ))

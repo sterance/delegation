@@ -139,8 +139,11 @@ struct Hub {
     job_id: String,
     conversation_id: String,
     owner_user_id: String,
-    /// Where the job may run: one client, or the owner's pool.
+    /// Where the job may run: one client, the owner's pool, or Auto.
     target: Target,
+    /// An Auto job's snapshot of the owner's priority list, kept for every
+    /// time it's queued again.
+    candidates: Vec<String>,
     /// Which time in the queue this is; a placement for an earlier one is
     /// ignored.
     ticket: u64,
@@ -181,6 +184,7 @@ impl Hub {
             conversation_id: job.conversation_id,
             owner_user_id: job.owner_user_id,
             target: job.target,
+            candidates: job.candidates,
             ticket,
             attempts: job.attempts,
             max_attempts: job.max_attempts,
@@ -401,6 +405,7 @@ impl ReplyRunner {
             subject: job.message_id.clone(),
             owner_user_id: job.owner_user_id.clone(),
             target: job.target.clone(),
+            candidates: job.candidates.clone(),
             avoid_client: None,
             not_before: None,
         });
@@ -411,13 +416,21 @@ impl ReplyRunner {
     /// and error are cleared and its job goes back to the queue aimed at
     /// `target`, with a fresh budget of `JOB_MAX_ATTEMPTS` attempts. A reply
     /// from before the job queue gets a job now. (Regenerate is different:
-    /// it adds a sibling reply.)
-    pub async fn retry(&self, owner: &str, message_id: &str, target: &Target) -> Result<(), RetryError> {
+    /// it adds a sibling reply.) `candidates` is an Auto target's fresh
+    /// snapshot of the owner's priority list.
+    pub async fn retry(
+        &self,
+        owner: &str,
+        message_id: &str,
+        target: &Target,
+        candidates: &[String],
+    ) -> Result<(), RetryError> {
         // Still finishing its last attempt.
         if self.lock().hubs.contains_key(message_id) {
             return Err(RetryError::NotRetryable(MessageStatus::Running));
         }
         let (owner, mid, target) = (owner.to_string(), message_id.to_string(), target.clone());
+        let candidates = candidates.to_vec();
         let max = self.chat.max_active_replies_per_user;
         let (budget, queue_timeout) = (self.jobs.max_attempts, self.jobs.queue_timeout);
         let outcome = self
@@ -447,7 +460,7 @@ impl ReplyRunner {
                 let (job_id, attempts, max_attempts) = match store::job_of_message(&tx, &mid)? {
                     Some(job_id) => {
                         let (attempts, max_attempts) =
-                            store::requeue_for_retry(&tx, &job_id, &target, budget, &now, &deadline_at)?;
+                            store::requeue_for_retry(&tx, &job_id, &target, &candidates, budget, &now, &deadline_at)?;
                         (job_id, attempts, max_attempts)
                     }
                     // A reply from before the job queue: its attempts so far
@@ -462,6 +475,7 @@ impl ReplyRunner {
                                 owner_user_id: &owner,
                                 message_id: &mid,
                                 target: &target,
+                                candidates: &candidates,
                                 attempts: message_attempts,
                                 max_attempts,
                                 now: &now,
@@ -489,6 +503,7 @@ impl ReplyRunner {
                     conversation_id,
                     owner_user_id: owner,
                     target,
+                    candidates,
                     attempts,
                     max_attempts,
                 }))
@@ -506,7 +521,7 @@ impl ReplyRunner {
         let message_id = placement.subject.as_str();
         let (job_id, ticket) = (placement.job_id.as_str(), placement.ticket);
         let (client_id, label) = (placement.client_id.clone(), placement.client_label.clone());
-        let model = placement.target.model().to_string();
+        let model = placement.model.clone();
 
         let mid = message_id.to_string();
         let history = match self.db.call(move |c| conversations::history_for(c, &mid)).await {
@@ -874,7 +889,7 @@ impl ReplyRunner {
                     Some(ChatErrorCode::Busy | ChatErrorCode::BusyWithAnotherModel) => true,
                     // Another client in the pool may have the model; a
                     // pinned job has nowhere else to go.
-                    Some(ChatErrorCode::ModelUnavailable) => matches!(hub.target, Target::Pool { .. }),
+                    Some(ChatErrorCode::ModelUnavailable) => hub.target.pooled(),
                     // No code is an older client: a failure, as it always was.
                     Some(ChatErrorCode::Other) | None => false,
                 };
@@ -984,6 +999,7 @@ impl ReplyRunner {
             subject: message_id.to_string(),
             owner_user_id: hub.owner_user_id.clone(),
             target: hub.target.clone(),
+            candidates: hub.candidates.clone(),
             avoid_client: lost_by,
             not_before: backoff.map(|wait| tokio::time::Instant::now() + wait),
         });
@@ -1498,6 +1514,7 @@ mod tests {
                         parent_id: parent,
                         max_active_per_user: 10,
                         target,
+                        candidates: &[],
                         max_attempts: f.runner.jobs.max_attempts,
                         queue_timeout: f.runner.jobs.queue_timeout,
                     },
@@ -1737,7 +1754,7 @@ mod tests {
 
         // orphaned -> queued (manual Retry, a fresh budget) -> assigned -> failed
         f.conn = connect(&f.live);
-        f.runner.retry(&f.owner, &id, &target()).await.unwrap();
+        f.runner.retry(&f.owner, &id, &target(), &[]).await.unwrap();
         let third = sent_attempt(&mut f.conn).await;
         settled(&f, &id, MessageStatus::Assigned).await;
         f.runner.on_client_event(
@@ -1755,7 +1772,7 @@ mod tests {
         assert_eq!(attempts_of(&f, &id).await, 3);
 
         // failed -> queued -> assigned -> running -> cancelled
-        f.runner.retry(&f.owner, &id, &target()).await.unwrap();
+        f.runner.retry(&f.owner, &id, &target(), &[]).await.unwrap();
         let fourth = sent_attempt(&mut f.conn).await;
         f.runner
             .on_client_event(f.conn.id, &fourth, ChatEvent::Chunk("b".into()));
@@ -1811,7 +1828,7 @@ mod tests {
         assert_eq!(db_state(&f, &id).await, (MessageStatus::Cancelled, "so far".into()));
         // A cancelled reply can't be retried.
         assert!(matches!(
-            f.runner.retry(&f.owner, &id, &target()).await,
+            f.runner.retry(&f.owner, &id, &target(), &[]).await,
             Err(RetryError::NotRetryable(MessageStatus::Cancelled))
         ));
     }

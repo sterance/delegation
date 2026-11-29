@@ -10,6 +10,8 @@ import type {
   Backend,
   ChatMessage,
   ChatModels,
+  PriorityItem,
+  TargetKind,
   Conversation,
   ConversationPage,
   MessageStatus,
@@ -545,9 +547,24 @@ export function cancelModelCommand(clientId: string, commandId: string): Promise
 
 // ---- chat ----
 
-/** Models on connected clients you can chat with: per client, and pooled across your own. */
+/** The model picker's three sections: Auto (with the priority list), models across your pool, and clients. */
 export function listChatModels(): Promise<ChatModels> {
   return request<ChatModels>('GET', '/api/chat/models')
+}
+
+/** Your Auto priority list, most capable first. */
+export function getModelPriority(): Promise<PriorityItem[]> {
+  return request<PriorityItem[]>('GET', '/api/me/model-priority')
+}
+
+/** Saves the order and the on/off switches; answers with the list as saved. */
+export function saveModelPriority(list: { model: string; enabled: boolean }[]): Promise<PriorityItem[]> {
+  return request<PriorityItem[]>('PUT', '/api/me/model-priority', list)
+}
+
+/** Back to the default order, everything on. */
+export function resetModelPriority(): Promise<PriorityItem[]> {
+  return request<PriorityItem[]>('DELETE', '/api/me/model-priority')
 }
 
 export function listConversations(before?: string | null): Promise<ConversationPage> {
@@ -681,8 +698,9 @@ export interface Job {
   kind: 'chat_reply'
   status: MessageStatus
   owner: { user_id: string; username: string }
-  target: { kind: 'client' | 'pool'; client_id: string | null; client_label: string | null }
-  model: string
+  target: { kind: TargetKind; client_id: string | null; client_label: string | null }
+  /** Null for an Auto job: each attempt says which model it ran on. */
+  model: string | null
   /** Attempts that reached a client, refusals not counted. */
   attempts: number
   max_attempts: number

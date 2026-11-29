@@ -3,9 +3,11 @@
 //! A job is a unit of work for a client, persisted in the `jobs` table so a
 //! restart doesn't lose it. Chat replies are the first (and so far only)
 //! kind; the reply runner (`replies.rs`) is their executor. A job is aimed
-//! at a [`Target`]: one client (a queue entry pinned to it) or the owner's
-//! pool (the next free client that offers the model). Both go through the
-//! same queue, and the scheduler (`scheduler.rs`) makes every assignment.
+//! at a [`Target`]: one client (a queue entry pinned to it), the owner's
+//! pool (the next free client that offers the model), or Auto (the most
+//! capable model in the owner's priority list that a free client in their
+//! pool offers). All three go through the same queue, and the scheduler
+//! (`scheduler.rs`) makes every assignment.
 //!
 //! `server/JOBS.md` describes the states, the placement rules, the attempt
 //! outcomes and recovery.
@@ -57,16 +59,28 @@ impl FromSql for JobKind {
 pub enum TargetKind {
     Client,
     Pool,
+    Auto,
 }
 
 impl TargetKind {
-    pub const ALL: [TargetKind; 2] = [TargetKind::Client, TargetKind::Pool];
+    pub const ALL: [TargetKind; 3] = [TargetKind::Client, TargetKind::Pool, TargetKind::Auto];
 
     pub fn as_str(self) -> &'static str {
         match self {
             TargetKind::Client => "client",
             TargetKind::Pool => "pool",
+            TargetKind::Auto => "auto",
         }
+    }
+}
+
+impl FromSql for TargetKind {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        let s = value.as_str()?;
+        Self::ALL
+            .into_iter()
+            .find(|k| k.as_str() == s)
+            .ok_or_else(|| FromSqlError::Other(format!("unknown target kind {s:?}").into()))
     }
 }
 
@@ -123,12 +137,20 @@ pub enum Target {
     /// `echo` while it's enabled). Catalog ids are the same on every
     /// client, which is what makes this meaningful.
     Pool { model: String },
+    /// The most capable model in the user's priority list that a client in
+    /// their pool can run right now. The list is read from the database at
+    /// submit, not sent by the browser, and the job keeps that snapshot
+    /// (its candidates) while it's queued.
+    Auto,
 }
 
 impl Target {
-    pub fn model(&self) -> &str {
+    /// The model it names. None for Auto, whose model is chosen at each
+    /// placement.
+    pub fn model(&self) -> Option<&str> {
         match self {
-            Target::Client { model, .. } | Target::Pool { model } => model,
+            Target::Client { model, .. } | Target::Pool { model } => Some(model),
+            Target::Auto => None,
         }
     }
 
@@ -136,14 +158,20 @@ impl Target {
         match self {
             Target::Client { .. } => TargetKind::Client,
             Target::Pool { .. } => TargetKind::Pool,
+            Target::Auto => TargetKind::Auto,
         }
     }
 
     pub fn pinned_client(&self) -> Option<&str> {
         match self {
             Target::Client { client_id, .. } => Some(client_id),
-            Target::Pool { .. } => None,
+            Target::Pool { .. } | Target::Auto => None,
         }
+    }
+
+    /// It may run on any client in the owner's pool (Pool and Auto).
+    pub fn pooled(&self) -> bool {
+        matches!(self, Target::Pool { .. } | Target::Auto)
     }
 }
 
@@ -246,7 +274,16 @@ mod tests {
         assert_eq!(pool, Target::Pool { model: "m".into() });
         assert_eq!(
             (pool.kind(), pool.model(), pool.pinned_client()),
-            (TargetKind::Pool, "m", None)
+            (TargetKind::Pool, Some("m"), None)
+        );
+        let auto: Target = serde_json::from_str(r#"{"kind":"auto"}"#).unwrap();
+        assert_eq!(
+            (auto.kind(), auto.model(), auto.pinned_client(), auto.pooled()),
+            (TargetKind::Auto, None, None, true)
+        );
+        assert_eq!(
+            serde_json::to_value(&auto).unwrap(),
+            serde_json::json!({ "kind": "auto" })
         );
         let client: Target = serde_json::from_str(r#"{"kind":"client","client_id":"c","model":"m"}"#).unwrap();
         assert_eq!(client.pinned_client(), Some("c"));

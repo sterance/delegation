@@ -2,9 +2,10 @@
 //!
 //! The server builds each request's history and owns each reply's
 //! lifecycle (`replies.rs`). A reply is a job in the queue (`jobs/`): a send
-//! names a target, either one client (`{ kind: "client", client_id, model }`)
-//! or the user's pool (`{ kind: "pool", model }`, "any of my clients"), and
-//! the scheduler places it. Replies stream to the dashboard as server-sent
+//! names a target: one client (`{ kind: "client", client_id, model }`), the
+//! user's pool (`{ kind: "pool", model }`, "any client"), or Auto
+//! (`{ kind: "auto" }`, the best model in the user's priority list that a
+//! client in their pool can run now), and the scheduler places it. Replies stream to the dashboard as server-sent
 //! events, from the reply's hub, so a stream can close and reconnect
 //! without affecting generation:
 //!
@@ -40,6 +41,7 @@ use crate::conversations::{self, Busy, Message, MessageRole, SetLeaf, TurnOutcom
 use crate::http::{ApiError, ApiJson, ApiResult};
 use crate::jobs::store::{self as job_store, OriginalTarget};
 use crate::live::usable;
+use crate::models::priority::{self, PriorityView};
 use crate::replies::{ReplyEvent, RetryError, Snapshot, Target};
 use crate::{log, AppState};
 use axum::{
@@ -55,137 +57,241 @@ use axum::{
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::time::Duration;
 use tokio::sync::{broadcast::error::RecvError, mpsc};
 use uuid::Uuid;
 
-#[derive(Serialize)]
-struct ChatModel {
-    client_id: String,
-    /// The client's friendly name (or hostname), for the picker.
-    client_name: String,
-    /// The id to send in a target.
-    model: String,
-    model_name: String,
-    backend: protocol::Backend,
-    state: protocol::ModelState,
+/// A client the user can see, with what they may do with it and what it
+/// can run right now.
+pub(crate) struct Reachable {
+    pub client_id: String,
+    /// Its friendly name (or hostname).
+    pub name: String,
+    pub owner_user_id: String,
+    pub owner_username: String,
+    pub can_use: bool,
+    pub can_pool: bool,
+    pub connected: bool,
+    /// The models it could answer with now (`available`, `loading` or
+    /// `loaded`), `echo` only while it's enabled. Empty while it's
+    /// disconnected: inventories only exist while connected.
+    pub models: Vec<protocol::LocalModel>,
 }
 
-/// "Any of my clients" for one model.
-#[derive(Serialize)]
-struct ChatPool {
-    /// The id to send in a pool target.
-    model: String,
-    model_name: String,
-    /// Connected clients in the user's pool that offer it.
-    clients: usize,
-    /// How many of them have it loaded already.
-    loaded_on: usize,
-}
-
-#[derive(Serialize)]
-struct ChatModels {
-    /// One entry per model offered by at least one connected client in the
-    /// user's pool.
-    pools: Vec<ChatPool>,
-    /// Every (client, model) the user can send to directly.
-    clients: Vec<ChatModel>,
-}
-
-/// What each client the user can see allows them: its name if they may Use
-/// it, and whether it's in their pool.
-struct Reach {
-    name: String,
-    can_use: bool,
-    can_pool: bool,
-}
-
-async fn reach(state: &AppState, user: &User) -> ApiResult<HashMap<String, Reach>> {
+/// Every client `user` can see, with its usable models.
+pub(crate) async fn reachable(state: &AppState, user: &User) -> ApiResult<Vec<Reachable>> {
+    let echo_on = state.settings.client.inference.echo_model_enabled;
     let viewer = user.clone();
     let rows = state.db.call(move |c| access::visible_clients(c, &viewer)).await?;
     Ok(rows
         .into_iter()
         .filter_map(|r| {
             let access = access::client_access(user, &r)?;
-            Some((
-                r.client_id,
-                Reach {
-                    name: r.friendly_name,
-                    can_use: access::allows(access, ClientAction::Use),
-                    can_pool: access::allows(access, ClientAction::Pool),
-                },
-            ))
+            let connection = state.live.sender(&r.client_id);
+            let models = connection
+                .as_ref()
+                .and_then(|conn| conn.inventory.as_ref())
+                .map(|inventory| {
+                    inventory
+                        .models
+                        .iter()
+                        .filter(|m| usable(m.state) && (echo_on || m.backend != protocol::Backend::Echo))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(Reachable {
+                can_use: access::allows(access, ClientAction::Use),
+                can_pool: access::allows(access, ClientAction::Pool),
+                connected: connection.is_some(),
+                models,
+                client_id: r.client_id,
+                name: r.friendly_name,
+                owner_user_id: r.owner_user_id,
+                owner_username: r.owner_username,
+            })
         })
         .collect())
 }
 
-/// `GET /api/chat/models`: `{ pools, clients }`. `clients` is the models on
-/// connected clients this user can Use that can answer now (`available`,
-/// `loading` or `loaded`), `echo` included while it's enabled; `pools` is
-/// the same models grouped across the clients in the user's pool.
+/// One model across the clients in a user's pool.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Availability {
+    /// Connected clients in the pool that offer it.
+    pub clients: usize,
+    /// How many of them could take it right now.
+    pub free_clients: usize,
+    /// How many of them have it loaded already.
+    pub loaded_on: usize,
+}
+
+/// What the pool among `clients` offers, by model id.
+pub(crate) fn pool_availability(state: &AppState, clients: &[Reachable]) -> HashMap<String, Availability> {
+    let load = state.replies.scheduler().load();
+    let mut by_model: HashMap<String, Availability> = HashMap::new();
+    for client in clients.iter().filter(|c| c.can_pool) {
+        for model in &client.models {
+            let here = by_model.entry(model.id.clone()).or_default();
+            here.clients += 1;
+            here.free_clients += usize::from(load.free_for(&client.client_id, &model.id));
+            here.loaded_on += usize::from(model.state == protocol::ModelState::Loaded);
+        }
+    }
+    by_model
+}
+
+#[derive(Serialize)]
+struct AutoSection {
+    /// The user's priority list, as `GET /api/me/model-priority` has it.
+    priority: Vec<PriorityView>,
+}
+
+/// "Any client" for one model.
+#[derive(Serialize, Debug, PartialEq)]
+struct PoolModel {
+    /// The id to send in a pool target.
+    model: String,
+    model_name: String,
+    /// Connected clients in the user's pool that offer it, busy or not.
+    clients: usize,
+    /// How many of them could take it right now.
+    free_clients: usize,
+    /// How many of them have it loaded already.
+    loaded_on: usize,
+    /// Queued jobs (anyone's) that name it.
+    queued: usize,
+}
+
+#[derive(Serialize)]
+struct Owner {
+    user_id: String,
+    username: String,
+}
+
+#[derive(Serialize)]
+struct ClientModel {
+    /// The id to send in a client target.
+    model: String,
+    model_name: String,
+    backend: protocol::Backend,
+    state: protocol::ModelState,
+}
+
+/// One client the user can Use.
+#[derive(Serialize)]
+struct PickerClient {
+    client_id: String,
+    /// Its friendly name (or hostname).
+    client_name: String,
+    owner: Owner,
+    connected: bool,
+    /// No slot is free: a reply sent to it waits in the queue.
+    busy: bool,
+    /// Queued jobs pinned to it.
+    queued_for: usize,
+    /// Its usable models; none while it's disconnected.
+    models: Vec<ClientModel>,
+}
+
+#[derive(Serialize)]
+struct ChatModels {
+    auto: AutoSection,
+    /// One entry per model offered by at least one connected client in the
+    /// user's pool.
+    models: Vec<PoolModel>,
+    /// Every client the user can Use.
+    clients: Vec<PickerClient>,
+}
+
+/// `GET /api/chat/models`: the picker's three sections, `{ auto, models,
+/// clients }`. Everything the user can send to is listed, busy or not,
+/// because sending to something busy simply queues.
 pub async fn list_models(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> ApiResult<Response> {
-    let echo_on = state.settings.client.inference.echo_model_enabled;
-    let live: Vec<_> = state
-        .live
-        .models()
-        .into_iter()
-        .filter(|(_, m)| echo_on || m.backend != protocol::Backend::Echo)
+    let priority = priority::priority_view(&state, &user).await?;
+    let clients = reachable(&state, &user).await?;
+    let availability = pool_availability(&state, &clients);
+    let scheduler = state.replies.scheduler();
+    let (load, queued_for, queued_for_model) = (scheduler.load(), scheduler.queued_for(), scheduler.queued_for_model());
+
+    let mut names: HashMap<&str, &str> = HashMap::new();
+    for client in &clients {
+        for model in &client.models {
+            names.entry(&model.id).or_insert(&model.display_name);
+        }
+    }
+    let mut models: Vec<PoolModel> = availability
+        .iter()
+        .map(|(id, here)| PoolModel {
+            model: id.clone(),
+            model_name: names.get(id.as_str()).map_or_else(|| id.clone(), |n| n.to_string()),
+            clients: here.clients,
+            free_clients: here.free_clients,
+            loaded_on: here.loaded_on,
+            queued: queued_for_model.get(id).copied().unwrap_or(0),
+        })
         .collect();
-    let mut models = ChatModels {
-        pools: Vec::new(),
-        clients: Vec::new(),
-    };
-    if live.is_empty() {
-        return Ok(Json(models).into_response());
-    }
-    let reach = reach(&state, &user).await?;
-    let mut pools: BTreeMap<String, ChatPool> = BTreeMap::new();
-    for (client_id, model) in live {
-        let Some(client) = reach.get(&client_id) else { continue };
-        if client.can_pool {
-            let pool = pools.entry(model.id.clone()).or_insert_with(|| ChatPool {
-                model: model.id.clone(),
-                model_name: model.display_name.clone(),
-                clients: 0,
-                loaded_on: 0,
-            });
-            pool.clients += 1;
-            pool.loaded_on += usize::from(model.state == protocol::ModelState::Loaded);
-        }
-        if client.can_use {
-            models.clients.push(ChatModel {
-                client_name: client.name.clone(),
-                client_id,
-                model: model.id,
-                model_name: model.display_name,
-                backend: model.backend,
-                state: model.state,
-            });
-        }
-    }
-    models.pools = pools.into_values().collect();
-    models
-        .pools
-        .sort_by(|a, b| (&a.model_name, &a.model).cmp(&(&b.model_name, &b.model)));
-    models.clients.sort_by(|a, b| {
-        (&a.client_name, &a.client_id, &a.model_name, &a.model).cmp(&(
+    models.sort_by(|a, b| (&a.model_name, &a.model).cmp(&(&b.model_name, &b.model)));
+
+    let mut picker_clients: Vec<PickerClient> = clients
+        .iter()
+        .filter(|c| c.can_use)
+        .map(|c| {
+            let mut models: Vec<ClientModel> = c
+                .models
+                .iter()
+                .map(|m| ClientModel {
+                    model: m.id.clone(),
+                    model_name: m.display_name.clone(),
+                    backend: m.backend,
+                    state: m.state,
+                })
+                .collect();
+            models.sort_by(|a, b| (&a.model_name, &a.model).cmp(&(&b.model_name, &b.model)));
+            PickerClient {
+                client_id: c.client_id.clone(),
+                client_name: c.name.clone(),
+                owner: Owner {
+                    user_id: c.owner_user_id.clone(),
+                    username: c.owner_username.clone(),
+                },
+                connected: c.connected,
+                busy: c.connected && load.busy(&c.client_id),
+                queued_for: queued_for.get(&c.client_id).copied().unwrap_or(0),
+                models,
+            }
+        })
+        .collect();
+    // The user's own first, then by owner and name.
+    picker_clients.sort_by(|a, b| {
+        let others = |c: &PickerClient| c.owner.user_id != user.id;
+        (others(a), &a.owner.username, &a.client_name, &a.client_id).cmp(&(
+            others(b),
+            &b.owner.username,
             &b.client_name,
             &b.client_id,
-            &b.model_name,
-            &b.model,
         ))
     });
-    Ok(Json(models).into_response())
+    Ok(Json(ChatModels {
+        auto: AutoSection { priority },
+        models,
+        clients: picker_clients,
+    })
+    .into_response())
 }
 
 /// Checked before anything is created. A client target: the user may Use
 /// the client, it's connected and offers the model (it may be busy: the job
 /// waits in the queue for it). A pool target: at least one connected client
 /// in the user's pool offers the model, so a job is never queued with
-/// nowhere to go. Either way, the queue has room.
-async fn check_target(state: &AppState, user: &User, target: &Target) -> ApiResult<()> {
+/// nowhere to go. An Auto target: at least one enabled model in the user's
+/// priority list is offered by a connected client in their pool. Either
+/// way, the queue has room.
+///
+/// Returns an Auto target's candidates: the enabled part of the user's
+/// list, best first, to snapshot into the job. Empty for the others.
+async fn check_target(state: &AppState, user: &User, target: &Target) -> ApiResult<Vec<String>> {
     let echo_off = !state.settings.client.inference.echo_model_enabled;
     match target {
         Target::Client { client_id, model } => {
@@ -204,7 +310,7 @@ async fn check_target(state: &AppState, user: &User, target: &Target) -> ApiResu
             };
             match conn.model(model) {
                 Some(m) if echo_off && m.backend == protocol::Backend::Echo => {}
-                Some(m) if usable(m.state) => return check_queue(state),
+                Some(m) if usable(m.state) => return check_queue(state).map(|()| Vec::new()),
                 Some(m) if m.state == protocol::ModelState::Downloading => {
                     return Err(ApiError::conflict(format!(
                         "{} is still downloading {}.",
@@ -219,19 +325,25 @@ async fn check_target(state: &AppState, user: &User, target: &Target) -> ApiResu
             )))
         }
         Target::Pool { model } => {
-            let reach = reach(state, user).await?;
-            let offered = reach.iter().filter(|(_, client)| client.can_pool).any(|(id, _)| {
-                state.live.sender(id).is_some_and(|conn| {
-                    conn.model(model)
-                        .is_some_and(|m| usable(m.state) && !(echo_off && m.backend == protocol::Backend::Echo))
-                })
-            });
-            if !offered {
+            let clients = reachable(state, user).await?;
+            if !pool_availability(state, &clients).contains_key(model) {
                 return Err(ApiError::conflict(format!(
                     "None of your clients offer {model} right now."
                 )));
             }
-            check_queue(state)
+            check_queue(state).map(|()| Vec::new())
+        }
+        Target::Auto => {
+            let candidates = priority::enabled_models(&priority::load(state, &user.id).await?);
+            let clients = reachable(state, user).await?;
+            let offered = pool_availability(state, &clients);
+            if !candidates.iter().any(|m| offered.contains_key(m)) {
+                return Err(ApiError::conflict(
+                    "None of the models in your Auto list are on your clients right now.",
+                ));
+            }
+            check_queue(state)?;
+            Ok(candidates)
         }
     }
 }
@@ -419,7 +531,7 @@ pub async fn send_message(
             )));
         }
     }
-    check_target(&state, &user, &body.target).await?;
+    let candidates = check_target(&state, &user, &body.target).await?;
 
     let max_active = state.settings.chat.max_active_replies_per_user;
     let jobs = state.settings.jobs;
@@ -437,6 +549,7 @@ pub async fn send_message(
                     parent_id: parent_id.as_deref(),
                     max_active_per_user: max_active,
                     target: &target,
+                    candidates: &candidates,
                     max_attempts: jobs.max_attempts,
                     queue_timeout: jobs.queue_timeout,
                 },
@@ -532,8 +645,8 @@ pub async fn retry_message(
             }
         }
     };
-    check_target(&state, &user, &target).await?;
-    match state.replies.retry(&user.id, &message_id, &target).await {
+    let candidates = check_target(&state, &user, &target).await?;
+    match state.replies.retry(&user.id, &message_id, &target, &candidates).await {
         Ok(()) => {}
         Err(RetryError::NotFound) => return Err(ApiError::not_found()),
         Err(RetryError::NotRetryable(_)) => {

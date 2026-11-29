@@ -109,7 +109,89 @@ pub const MIGRATIONS: &[Migration] = &[
         rebuilds_tables: false,
         apply: |tx| sql(tx, V3_JOBS),
     },
+    Migration {
+        version: 4,
+        name: "auto targets and model priority",
+        // Breaking: an `auto` job has no model, and the version-3 build
+        // reads `jobs.model` as always present (in startup recovery, Retry
+        // and the jobs API), so it would fail on the first such row. A
+        // rollback across this migration refuses to start; the way back is
+        // the backup written before it.
+        min_compatible: 4,
+        rebuilds_tables: true,
+        apply: |tx| sql(tx, V4_AUTO),
+    },
 ];
+
+/// Version 4: Auto targets. `jobs` is rebuilt so `target_kind` accepts
+/// `'auto'`, `model` may be NULL (an auto job's model is chosen at each
+/// placement) and `candidates_json` holds an auto job's snapshot of its
+/// owner's priority list. `user_model_priority` is that list.
+const V4_AUTO: &str = r#"
+        CREATE TABLE jobs_new (
+          id                TEXT PRIMARY KEY,
+          kind              TEXT NOT NULL CHECK (kind IN ('chat_reply')),
+          owner_user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          -- The chat reply this job produces. Required for chat_reply jobs.
+          message_id        TEXT UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+          status            TEXT NOT NULL CHECK (status IN ('queued','assigned','running','completed','failed','cancelled','orphaned')),
+          target_kind       TEXT NOT NULL CHECK (target_kind IN ('client','pool','auto')),
+          -- Set for target_kind = 'client'. If the client is deleted, a queued job fails.
+          pinned_client_id  TEXT REFERENCES clients(client_id) ON DELETE SET NULL,
+          -- NULL for target_kind = 'auto': each attempt records the model it ran on.
+          model             TEXT,
+          -- For target_kind = 'auto': the owner's enabled priority list at
+          -- submit (or Retry), most capable first, as a JSON array of model ids.
+          candidates_json   TEXT,
+          -- Reserved for later requirements (e.g. minimum VRAM); NULL for now.
+          requirements_json TEXT,
+          attempts          INTEGER NOT NULL DEFAULT 0,
+          max_attempts      INTEGER NOT NULL,
+          -- Who has the current attempt (NULL while queued).
+          attempt_id        TEXT,
+          client_id         TEXT REFERENCES clients(client_id) ON DELETE SET NULL,
+          error             TEXT,
+          created_at        TEXT NOT NULL,
+          -- When it last entered the queue; the scheduler serves oldest first.
+          queued_at         TEXT NOT NULL,
+          -- A queued job that isn't assigned by then fails.
+          deadline_at       TEXT,
+          -- Don't assign before this (backoff after a client refused it).
+          not_before        TEXT,
+          finished_at       TEXT,
+          CHECK (kind <> 'chat_reply' OR message_id IS NOT NULL),
+          CHECK (target_kind <> 'client' OR pinned_client_id IS NOT NULL OR status NOT IN ('queued','assigned','running')),
+          CHECK ((target_kind = 'auto') = (model IS NULL AND candidates_json IS NOT NULL)),
+          -- The one above still lets a client or pool job lose its model,
+          -- or gain candidates: only auto jobs go without a model, and only
+          -- they have candidates.
+          CHECK ((target_kind = 'auto') = (model IS NULL)),
+          CHECK ((target_kind = 'auto') = (candidates_json IS NOT NULL))
+        );
+        INSERT INTO jobs_new (id, kind, owner_user_id, message_id, status, target_kind, pinned_client_id, model,
+          candidates_json, requirements_json, attempts, max_attempts, attempt_id, client_id, error, created_at,
+          queued_at, deadline_at, not_before, finished_at)
+        SELECT id, kind, owner_user_id, message_id, status, target_kind, pinned_client_id, model,
+          NULL, requirements_json, attempts, max_attempts, attempt_id, client_id, error, created_at,
+          queued_at, deadline_at, not_before, finished_at
+        FROM jobs;
+        DROP TABLE jobs;
+        ALTER TABLE jobs_new RENAME TO jobs;
+        -- Dropping the table dropped its indexes: recreate them.
+        CREATE INDEX jobs_queued ON jobs(queued_at) WHERE status = 'queued';
+        CREATE INDEX jobs_active_by_owner ON jobs(owner_user_id) WHERE status IN ('queued','assigned','running');
+        CREATE INDEX jobs_by_client ON jobs(client_id);
+        CREATE INDEX jobs_by_pinned_client ON jobs(pinned_client_id);
+
+        -- Each user's Auto priority list. No rows means the defaults.
+        CREATE TABLE user_model_priority (
+          user_id   TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          model     TEXT NOT NULL,     -- a catalog id, or 'echo'
+          position  INTEGER NOT NULL,  -- 0 = first choice
+          enabled   INTEGER NOT NULL,  -- 0 = never used by Auto
+          PRIMARY KEY (user_id, model)
+        );
+        "#;
 
 /// Version 3: the job queue. `messages` is unchanged; a chat reply's job
 /// carries the same status as its message, written in the same transaction.
@@ -673,11 +755,21 @@ mod tests {
         // and job_attempts.outcome.
         use crate::jobs::{AttemptOutcome, JobKind, JobStatus, TargetKind};
         let insert_job = |id: &str, kind: &str, status: &str, target_kind: &str| {
+            // An auto job has candidates instead of a model.
+            let auto = target_kind == "auto";
             conn.execute(
                 "INSERT INTO jobs (id, kind, owner_user_id, message_id, status, target_kind, pinned_client_id,
-                   model, max_attempts, created_at, queued_at)
-                 VALUES (?1, ?2, 'u1', ?3, ?4, ?5, 'c1', 'm', 3, 't', 't')",
-                (id, kind, format!("s-{status}"), status, target_kind),
+                   model, candidates_json, max_attempts, created_at, queued_at)
+                 VALUES (?1, ?2, 'u1', ?3, ?4, ?5, 'c1', ?6, ?7, 3, 't', 't')",
+                (
+                    id,
+                    kind,
+                    format!("s-{status}"),
+                    status,
+                    target_kind,
+                    (!auto).then_some("m"),
+                    auto.then_some(r#"["m"]"#),
+                ),
             )
         };
         for status in JobStatus::ALL {
@@ -714,6 +806,11 @@ mod tests {
             "UPDATE jobs SET message_id = NULL",
             // An active job pinned to a client needs that client.
             "UPDATE jobs SET target_kind = 'client', pinned_client_id = NULL",
+            // Only auto jobs go without a model, and they need candidates.
+            "UPDATE jobs SET model = NULL",
+            "UPDATE jobs SET target_kind = 'auto'",
+            "UPDATE jobs SET target_kind = 'auto', model = NULL",
+            "UPDATE jobs SET candidates_json = '[]'",
         ] {
             assert!(conn.execute(bad, []).is_err(), "{bad} should be refused");
         }
@@ -747,8 +844,8 @@ mod tests {
             )
             .unwrap();
         }
-        let mut conn = open_with(&path, MIGRATIONS, 3).unwrap();
-        assert!(version(&conn) >= 3);
+        let conn = open_with(&path, &MIGRATIONS[..3], 3).unwrap();
+        assert_eq!(version(&conn), 3);
         // Everything that was there still is, untouched.
         let counts: Vec<i64> = V1_TABLES.iter().map(|t| count(&conn, t)).collect();
         assert_eq!(counts, [2, 1, 1, 1, 1, 1, 3]);
@@ -765,6 +862,8 @@ mod tests {
         let copy = Connection::open(&backup).unwrap();
         assert_eq!(version(&copy), 2);
         assert!(!has_table(&copy, "jobs"));
+        drop(conn);
+        let mut conn = open_with(&path, MIGRATIONS, 3).unwrap();
 
         // Old replies have no job: the one that was active is orphaned at
         // startup as before, and a new job can point at an old message.
@@ -790,6 +889,101 @@ mod tests {
                 []
             )
             .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_4_rebuilds_jobs_for_auto_targets_and_keeps_every_row() {
+        let dir = temp_dir("auto");
+        let path = dir.join("delegation.db").to_string_lossy().into_owned();
+        let dump = |conn: &Connection| -> Vec<String> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id || '|' || kind || '|' || owner_user_id || '|' || message_id || '|' || status || '|' ||
+                       target_kind || '|' || COALESCE(pinned_client_id, '-') || '|' || model || '|' ||
+                       COALESCE(requirements_json, '-') || '|' || attempts || '|' || max_attempts || '|' ||
+                       COALESCE(attempt_id, '-') || '|' || COALESCE(client_id, '-') || '|' || COALESCE(error, '-') ||
+                       '|' || created_at || '|' || queued_at || '|' || COALESCE(deadline_at, '-') || '|' ||
+                       COALESCE(not_before, '-') || '|' || COALESCE(finished_at, '-')
+                     FROM jobs ORDER BY id",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            rows
+        };
+        let before = {
+            let conn = open_with(&path, &MIGRATIONS[..3], 3).unwrap();
+            fill_v1(&conn);
+            conn.execute_batch(
+                "INSERT INTO messages (id, conversation_id, parent_id, role, content, status, created_at)
+                   VALUES ('m3', 'conv', 'm1', 'assistant', '', 'queued', 't');
+                 INSERT INTO jobs (id, kind, owner_user_id, message_id, status, target_kind, pinned_client_id, model,
+                   attempts, max_attempts, created_at, queued_at, deadline_at)
+                   VALUES ('queued', 'chat_reply', 'u1', 'm3', 'queued', 'pool', NULL, 'echo', 1, 3, 't', 'q', 'd');
+                 INSERT INTO jobs (id, kind, owner_user_id, message_id, status, target_kind, pinned_client_id, model,
+                   attempts, max_attempts, attempt_id, client_id, error, created_at, queued_at, finished_at)
+                   VALUES ('finished', 'chat_reply', 'u1', 'm2', 'completed', 'client', 'c1', 'echo', 1, 3, 'a1',
+                     'c1', NULL, 't', 'q', 'f');
+                 INSERT INTO job_attempts (id, job_id, number, client_id, client_label, model, assigned_at, ended_at,
+                   outcome)
+                   VALUES ('a1', 'finished', 1, 'c1', 'host', 'echo', 't', 't', 'completed');",
+            )
+            .unwrap();
+            dump(&conn)
+        };
+        assert_eq!(before.len(), 2);
+
+        let conn = open_with(&path, MIGRATIONS, 3).unwrap();
+        assert_eq!(version(&conn), 4);
+        assert_eq!(dump(&conn), before, "every row, every column");
+        assert_eq!(count(&conn, "job_attempts"), 1);
+        let counts: Vec<i64> = V1_TABLES.iter().map(|t| count(&conn, t)).collect();
+        assert_eq!(counts, [2, 1, 1, 1, 1, 1, 3]);
+        let candidates: Option<String> = conn
+            .query_row("SELECT candidates_json FROM jobs WHERE id = 'queued'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(candidates, None);
+        // The indexes came back with the table.
+        let indexes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'jobs' AND sql IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 4);
+        let fk: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk, 0);
+        // An auto job and a priority list fit; the list goes with its user.
+        conn.execute_batch(
+            "INSERT INTO messages (id, conversation_id, parent_id, role, content, status, created_at)
+               VALUES ('m4', 'conv', 'm1', 'assistant', '', 'queued', 't');
+             INSERT INTO jobs (id, kind, owner_user_id, message_id, status, target_kind, candidates_json,
+               max_attempts, created_at, queued_at)
+               VALUES ('auto', 'chat_reply', 'u2', 'm4', 'queued', 'auto', '[\"echo\"]', 3, 't', 't');
+             INSERT INTO user_model_priority VALUES ('u2', 'echo', 0, 1);",
+        )
+        .unwrap();
+        conn.execute("DELETE FROM users WHERE id = 'u2'", []).unwrap();
+        assert_eq!(count(&conn, "user_model_priority"), 0);
+        assert_eq!(count(&conn, "jobs"), 2);
+
+        // Breaking: a version-3 build refuses the database, naming the backup.
+        assert_eq!(MIGRATIONS[3].min_compatible, 4);
+        assert!(MIGRATIONS[3].rebuilds_tables);
+        drop(conn);
+        let err = format!("{:#}", open_with(&path, &MIGRATIONS[..3], 3).expect_err("refused"));
+        assert!(err.contains("schema version 4"), "{err}");
+        let backup = list_backups(&path).pop().expect("backed up first");
+        assert!(err.contains(&backup.display().to_string()), "{err}");
+        let copy = Connection::open(&backup).unwrap();
+        assert_eq!(version(&copy), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

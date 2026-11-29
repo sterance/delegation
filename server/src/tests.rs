@@ -1180,12 +1180,12 @@ async fn clients_belong_to_whoever_minted_the_code() {
     assert_eq!(models.as_array().unwrap().len(), 1);
     assert_eq!(models[0]["client_id"], a1);
     assert_eq!(models[0]["client_name"], "Alice's PC");
+    assert_eq!(models[0]["owner"]["username"], "alice");
     let admins = app.get("/api/chat/models", &admin).await.json;
     assert_eq!(admins["clients"].as_array().unwrap().len(), 2);
     assert_eq!(
-        admins["pools"],
-        json!([]),
-        "the admin may use them directly, but neither is in the admin's pool"
+        admins["models"][0]["clients"], 2,
+        "the admin pools everyone's clients: {admins}"
     );
     let r = app
         .post(
@@ -2473,7 +2473,7 @@ async fn pool_targets_need_a_client_and_the_queue_has_a_limit() {
     let alice = app.signup("alice").await;
     let bob = app.signup("bob").await;
     let bobs = app.enroll(&bob, "bob-pc").await;
-    let _bob_conn = app.connect(&bobs);
+    let mut bob_conn = app.connect(&bobs);
     let send = |cookie: String, conversation: String, target: Value| {
         let app = &app;
         async move {
@@ -2497,9 +2497,11 @@ async fn pool_targets_need_a_client_and_the_queue_has_a_limit() {
             .status,
         StatusCode::NOT_FOUND
     );
-    // Bob's client doesn't count for the admin either: the admin may send
-    // to it directly, but it isn't in the admin's pool.
-    assert_eq!(send(admin.clone(), new_id(), pool()).await.status, StatusCode::CONFLICT);
+    // Bob's client is in the admin's pool, though: the admin pools everything.
+    let (_, admins) = start_send(&app, &admin, "admin's", pool()).await;
+    let (attempt, messages) = next_request(&mut bob_conn).await;
+    echo(&app, &bob_conn, &attempt, &messages);
+    assert_eq!(ending(&admins.await.unwrap()).1["status"], "completed");
 
     let client = app.enroll(&alice, "alice-pc").await;
     let mut conn = app.connect_with(
@@ -2557,33 +2559,83 @@ async fn the_reply_limits_count_queued_replies() {
 async fn a_pooled_job_never_lands_on_someone_elses_client() {
     let app = test_app(&[]).await;
     let admin = app.setup_admin().await;
+    let alice = app.signup("alice").await;
     let bob = app.signup("bob").await;
-    let admins = app.enroll(&admin, "admin-pc").await;
+    let alices = app.enroll(&alice, "alice-pc").await;
     let bobs = app.enroll(&bob, "bob-pc").await;
-    let mut admin_conn = app.connect(&admins);
+    let mut alice_conn = app.connect(&alices);
     let mut bob_conn = app.connect(&bobs);
 
-    // The admin's own client is busy and Bob's is idle. The admin's pooled
-    // reply waits for the admin's client all the same.
-    let (_, first) = start_send(&app, &admin, "one", pool()).await;
-    let (a1, m1) = next_request(&mut admin_conn).await;
-    let (conv, second) = start_send(&app, &admin, "two", pool()).await;
-    let reply = leaf(&app, &admin, &conv).await;
+    // Alice's own client is busy and Bob's is idle. Her pooled reply waits
+    // for her client all the same.
+    let (_, first) = start_send(&app, &alice, "one", pool()).await;
+    let (a1, m1) = next_request(&mut alice_conn).await;
+    let (conv, second) = start_send(&app, &alice, "two", pool()).await;
+    let reply = leaf(&app, &alice, &conv).await;
     assert_eq!(queue_of(&app, &reply).await["waiting_for"], "a_free_client");
     nothing_sent(&mut bob_conn).await;
 
-    // A reply sent straight to Bob's client does go there.
-    let (_, direct) = start_send(&app, &admin, "direct", target(&bobs)).await;
+    // The admin's pool is every client: the admin's pooled reply takes
+    // Bob's idle one.
+    let (_, admins) = start_send(&app, &admin, "admin's", pool()).await;
     let (a3, m3) = next_request(&mut bob_conn).await;
     echo(&app, &bob_conn, &a3, &m3);
-    assert_eq!(ending(&direct.await.unwrap()).1["status"], "completed");
+    assert_eq!(ending(&admins.await.unwrap()).1["status"], "completed");
 
-    echo(&app, &admin_conn, &a1, &m1);
+    echo(&app, &alice_conn, &a1, &m1);
     assert_eq!(ending(&first.await.unwrap()).1["status"], "completed");
-    let (a2, m2) = next_request(&mut admin_conn).await;
-    echo(&app, &admin_conn, &a2, &m2);
+    let (a2, m2) = next_request(&mut alice_conn).await;
+    echo(&app, &alice_conn, &a2, &m2);
     assert_eq!(ending(&second.await.unwrap()).1["status"], "completed");
     nothing_sent(&mut bob_conn).await;
+}
+
+#[tokio::test]
+async fn the_admins_jobs_wait_their_turn_and_cancel_nothing() {
+    let app = test_app(&[]).await;
+    let admin = app.setup_admin().await;
+    let bob = app.signup("bob").await;
+    let bobs = app.enroll(&bob, "bob-pc").await;
+    let mut bob_conn = app.connect(&bobs);
+
+    // Bob's client is busy with his first reply, and his second is queued
+    // for it. Then the admin sends a pooled reply and an Auto one.
+    let (_, first) = start_send(&app, &bob, "one", target(&bobs)).await;
+    let (a1, _) = next_request(&mut bob_conn).await;
+    let (bob_conv, second) = start_send(&app, &bob, "two", pool()).await;
+    queue_of(&app, &leaf(&app, &bob, &bob_conv).await).await;
+    let (admin_conv, pooled) = start_send(&app, &admin, "admin's", pool()).await;
+    let admin_reply = leaf(&app, &admin, &admin_conv).await;
+    assert_eq!(queue_of(&app, &admin_reply).await["position"], 2, "behind Bob's");
+    let (auto_conv, auto) = start_send(&app, &admin, "admin's auto", json!({ "kind": "auto" })).await;
+    let auto_reply = leaf(&app, &admin, &auto_conv).await;
+    assert_eq!(queue_of(&app, &auto_reply).await["position"], 3);
+    // Nothing is interrupted: the client is sent no cancel and no request.
+    nothing_sent(&mut bob_conn).await;
+
+    // A slot frees: Bob's job, queued first, gets it.
+    chunk(&app, &bob_conn, &a1, "one");
+    done(&app, &bob_conn, &a1);
+    assert_eq!(ending(&first.await.unwrap()).1["status"], "completed");
+    let (a2, m2) = next_request(&mut bob_conn).await;
+    assert_eq!(m2.last().unwrap().content, "two");
+    assert_eq!(
+        message(&app, &admin, &admin_conv, &admin_reply).await["status"],
+        "queued"
+    );
+    echo(&app, &bob_conn, &a2, &m2);
+    assert_eq!(ending(&second.await.unwrap()).1["status"], "completed");
+
+    // Then the admin's, in the order they were sent.
+    let (a3, m3) = next_request(&mut bob_conn).await;
+    assert_eq!(m3.last().unwrap().content, "admin's");
+    echo(&app, &bob_conn, &a3, &m3);
+    assert_eq!(ending(&pooled.await.unwrap()).1["status"], "completed");
+    let (a4, m4) = next_request(&mut bob_conn).await;
+    echo(&app, &bob_conn, &a4, &m4);
+    let events = auto.await.unwrap();
+    assert_eq!(ending(&events).1["status"], "completed");
+    assert_eq!(streamed_text(&events), "admin's auto");
 }
 
 #[tokio::test]
@@ -2903,6 +2955,15 @@ async fn offline_clients_fail_commands_immediately() {
     assert!(detail["commands"][0]["error"].as_str().unwrap().contains("resume"));
 }
 
+/// The ids of a list's entries, by `key`.
+fn ids_of(list: &Value, key: &str) -> Vec<String> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m[key].as_str().unwrap().to_string())
+        .collect()
+}
+
 #[tokio::test]
 async fn the_picker_lists_usable_models_on_clients_the_user_can_use() {
     let app = test_app(&[]).await;
@@ -2922,43 +2983,75 @@ async fn the_picker_lists_usable_models_on_clients_the_user_can_use() {
         ],
     );
     let _b = app.connect_with(&b1, vec![model("bobs", Backend::LlamaCpp, ModelState::Available)]);
+    // Enrolled but never connected.
+    let a_off = app.enroll(&alice, "alice-old").await;
 
     let both = app.get("/api/chat/models", &alice).await.json;
-    let list = &both["clients"];
-    let ids: Vec<&str> = list
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["model"].as_str().unwrap())
-        .collect();
-    assert_eq!(ids, vec!["echo", "ready", "warm"], "{list}");
-    assert_eq!(list[1]["model_name"], "ready model");
-    assert_eq!(list[1]["client_name"], "alice-pc");
-    assert_eq!(list[1]["backend"], "llama_cpp");
-    // "Any of my clients": one entry per model her pool offers.
+    let clients = &both["clients"];
     assert_eq!(
-        both["pools"],
+        ids_of(clients, "client_name"),
+        vec!["alice-old", "alice-pc"],
+        "{clients}"
+    );
+    let pc = &clients[1];
+    assert_eq!(
+        (&pc["client_id"], &pc["connected"], &pc["busy"]),
+        (&json!(a1), &json!(true), &json!(false))
+    );
+    assert_eq!(pc["owner"]["username"], "alice");
+    assert_eq!(ids_of(&pc["models"], "model"), vec!["echo", "ready", "warm"]);
+    assert_eq!(
+        pc["models"][1],
+        json!({ "model": "ready", "model_name": "ready model", "backend": "llama_cpp", "state": "available" })
+    );
+    // Offline: listed, with no models.
+    assert_eq!(
+        (
+            &clients[0]["client_id"],
+            &clients[0]["connected"],
+            &clients[0]["models"]
+        ),
+        (&json!(a_off), &json!(false), &json!([]))
+    );
+    // "Any client": one entry per model her pool offers.
+    assert_eq!(
+        both["models"],
         json!([
-            { "model": "echo", "model_name": "echo model", "clients": 1, "loaded_on": 1 },
-            { "model": "ready", "model_name": "ready model", "clients": 1, "loaded_on": 0 },
-            { "model": "warm", "model_name": "warm model", "clients": 1, "loaded_on": 1 },
+            { "model": "echo", "model_name": "echo model", "clients": 1, "free_clients": 1, "loaded_on": 1, "queued": 0 },
+            { "model": "ready", "model_name": "ready model", "clients": 1, "free_clients": 1, "loaded_on": 0, "queued": 0 },
+            { "model": "warm", "model_name": "warm model", "clients": 1, "free_clients": 1, "loaded_on": 1, "queued": 0 },
         ])
     );
+    // Auto: the whole priority list, offered or not.
+    let priority = &both["auto"]["priority"];
+    assert_eq!(ids_of(priority, "model"), vec!["qwen2.5-0.5b-instruct-q4_k_m", "echo"]);
+    assert_eq!(
+        (&priority[0]["offered"], &priority[0]["enabled"]),
+        (&json!(false), &json!(true))
+    );
+    assert_eq!(
+        (&priority[1]["offered"], &priority[1]["free"]),
+        (&json!(true), &json!(true))
+    );
+
+    // The admin sees and pools every client, with their owners.
     let all = app.get("/api/chat/models", &admin).await.json;
     assert_eq!(
-        all["clients"].as_array().unwrap().len(),
-        4,
-        "the admin can use Bob's too"
+        ids_of(&all["clients"], "client_name"),
+        vec!["alice-old", "alice-pc", "bob-pc"]
     );
-    assert_eq!(all["pools"], json!([]), "but pools only their own clients");
+    assert_eq!(all["clients"][2]["owner"]["username"], "bob");
+    assert_eq!(ids_of(&all["models"], "model"), vec!["bobs", "echo", "ready", "warm"]);
+    // Bob's model isn't Alice's to see.
+    assert!(!ids_of(&both["models"], "model").contains(&"bobs".to_string()));
 
     // A second client of Alice's with the same model joins the pool.
     let a2 = app.enroll(&alice, "alice-laptop").await;
     let _a2 = app.connect_with(&a2, vec![model("ready", Backend::LlamaCpp, ModelState::Loaded)]);
-    let pools = app.get("/api/chat/models", &alice).await.json["pools"].clone();
+    let models = app.get("/api/chat/models", &alice).await.json["models"].clone();
     assert_eq!(
-        pools[1],
-        json!({ "model": "ready", "model_name": "ready model", "clients": 2, "loaded_on": 1 })
+        models[1],
+        json!({ "model": "ready", "model_name": "ready model", "clients": 2, "free_clients": 2, "loaded_on": 1, "queued": 0 })
     );
 
     // Sending to a model that's still downloading is refused.
@@ -2978,10 +3071,43 @@ async fn the_picker_lists_usable_models_on_clients_the_user_can_use() {
     let alice = app.signup("alice").await;
     let a1 = app.enroll(&alice, "alice-pc").await;
     let _a = app.connect(&a1);
+    let list = app.get("/api/chat/models", &alice).await.json;
+    assert_eq!(list["models"], json!([]));
+    assert_eq!(list["clients"][0]["models"], json!([]));
     assert_eq!(
-        app.get("/api/chat/models", &alice).await.json,
-        json!({ "pools": [], "clients": [] })
+        ids_of(&list["auto"]["priority"], "model"),
+        vec!["qwen2.5-0.5b-instruct-q4_k_m"]
     );
+}
+
+#[tokio::test]
+async fn busy_clients_and_all_busy_models_are_listed_with_their_state() {
+    let (app, alice, client, mut conn) = alice_with_a_client(&[]).await;
+    let (_, _running) = start_send(&app, &alice, "one", pool()).await;
+    let _ = next_request(&mut conn).await;
+    let (conv, _waiting) = start_send(&app, &alice, "two", target(&client)).await;
+    queue_of(&app, &leaf(&app, &alice, &conv).await).await;
+    let (conv, _pooled) = start_send(&app, &alice, "three", pool()).await;
+    queue_of(&app, &leaf(&app, &alice, &conv).await).await;
+
+    let list = app.get("/api/chat/models", &alice).await.json;
+    let pc = &list["clients"][0];
+    assert_eq!(
+        (&pc["busy"], &pc["queued_for"], &pc["models"][0]["model"]),
+        (&json!(true), &json!(1), &json!("echo"))
+    );
+    assert_eq!(
+        list["models"],
+        json!([{ "model": "echo", "model_name": "echo model", "clients": 1, "free_clients": 0, "loaded_on": 1, "queued": 2 }])
+    );
+    let priority = app.get("/api/me/model-priority", &alice).await.json;
+    let echo = priority
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["model"] == "echo")
+        .unwrap();
+    assert_eq!((&echo["offered"], &echo["free"]), (&json!(true), &json!(false)));
 }
 
 #[tokio::test]
@@ -2998,13 +3124,6 @@ async fn inference_echo_model_controls_echo_on_cards_and_in_chat() {
                 model("ready", Backend::LlamaCpp, ModelState::Available),
             ],
         );
-        let ids_of = |list: &Value, key: &str| -> Vec<String> {
-            list.as_array()
-                .unwrap()
-                .iter()
-                .map(|m| m[key].as_str().unwrap().to_string())
-                .collect()
-        };
         let detail = app.get(&format!("/api/clients/{a1}/models"), &alice).await.json;
         assert_eq!(
             ids_of(&detail["models"], "id"),
@@ -3013,14 +3132,14 @@ async fn inference_echo_model_controls_echo_on_cards_and_in_chat() {
         );
         let list = app.get("/api/chat/models", &alice).await.json;
         assert_eq!(
-            ids_of(&list["clients"], "model"),
+            ids_of(&list["clients"][0]["models"], "model"),
             ids,
             "chat, INFERENCE_ECHO_MODEL={on}: {list}"
         );
         assert_eq!(
-            ids_of(&list["pools"], "model"),
+            ids_of(&list["models"], "model"),
             ids,
-            "pools, INFERENCE_ECHO_MODEL={on}: {list}"
+            "pool models, INFERENCE_ECHO_MODEL={on}: {list}"
         );
     }
 }
@@ -3239,4 +3358,267 @@ async fn models_needing_a_newer_runtime_are_not_installed_on_older_clients() {
         )
         .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
+}
+
+// ---------------- Auto ----------------
+
+fn auto() -> Value {
+    json!({ "kind": "auto" })
+}
+
+/// Alice with two clients: `gpu-pc` with the test model (on disk, not
+/// loaded) and `laptop` with echo (loaded). Her default list puts the test
+/// model first.
+async fn alice_with_gpu_and_laptop() -> (TestApp, String, [String; 2], [ConnHandle; 2]) {
+    let app = test_app(&[]).await;
+    app.setup_admin().await;
+    let alice = app.signup("alice").await;
+    let gpu = app.enroll(&alice, "gpu-pc").await;
+    let laptop = app.enroll(&alice, "laptop").await;
+    let gpu_conn = app.connect_with(&gpu, vec![model(TEST_MODEL, Backend::LlamaCpp, ModelState::Available)]);
+    let laptop_conn = app.connect(&laptop);
+    (app, alice, [gpu, laptop], [gpu_conn, laptop_conn])
+}
+
+/// The models a reply's job ran on, attempt by attempt.
+async fn attempt_models(app: &TestApp, cookie: &str, reply: &str) -> Vec<String> {
+    let jobs = app.get("/api/jobs", cookie).await.json["jobs"].clone();
+    let job = jobs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["message_id"] == reply)
+        .unwrap()
+        .clone();
+    assert_eq!((&job["target"]["kind"], &job["model"]), (&json!("auto"), &Value::Null));
+    ids_of(&job["history"], "model")
+}
+
+#[tokio::test]
+async fn auto_takes_the_best_free_model_and_falls_back_when_it_is_busy() {
+    let (app, alice, _, [mut gpu, mut laptop]) = alice_with_gpu_and_laptop().await;
+
+    // The higher-priority model wins, cold as it is.
+    let (c1, first) = start_send(&app, &alice, "one", auto()).await;
+    let (a1, m1) = next_request(&mut gpu).await;
+    // With it busy, the next goes to the lower one.
+    let (c2, second) = start_send(&app, &alice, "two", auto()).await;
+    let (a2, m2) = next_request(&mut laptop).await;
+    // Both busy: the third waits, then takes whichever frees first.
+    let (c3, third) = start_send(&app, &alice, "three", auto()).await;
+    let r3 = leaf(&app, &alice, &c3).await;
+    assert_eq!(queue_of(&app, &r3).await["waiting_for"], "a_free_client");
+    nothing_sent(&mut gpu).await;
+    nothing_sent(&mut laptop).await;
+    echo(&app, &laptop, &a2, &m2);
+    let (a3, m3) = next_request(&mut laptop).await;
+    echo(&app, &laptop, &a3, &m3);
+    echo(&app, &gpu, &a1, &m1);
+
+    for (conv, reader, text, model, label) in [
+        (c1, first, "one", TEST_MODEL, "gpu-pc"),
+        (c2, second, "two", "echo", "laptop"),
+        (c3, third, "three", "echo", "laptop"),
+    ] {
+        let events = reader.await.unwrap();
+        assert_eq!(ending(&events).1["status"], "completed");
+        assert_eq!(streamed_text(&events), text);
+        assert_eq!(events[0].1["reply"]["target_kind"], "auto");
+        let reply = leaf(&app, &alice, &conv).await;
+        let answered = message(&app, &alice, &conv, &reply).await;
+        assert_eq!(
+            (&answered["model"], &answered["client_label"], &answered["target_kind"]),
+            (&json!(model), &json!(label), &json!("auto"))
+        );
+        assert_eq!(attempt_models(&app, &alice, &reply).await, vec![model]);
+    }
+}
+
+#[tokio::test]
+async fn a_queued_auto_job_keeps_its_snapshot_of_the_list() {
+    let app = test_app(&[]).await;
+    app.setup_admin().await;
+    let alice = app.signup("alice").await;
+    let gpu = app.enroll(&alice, "gpu-pc").await;
+    let mut gpu_conn = app.connect_with(&gpu, vec![model(TEST_MODEL, Backend::LlamaCpp, ModelState::Loaded)]);
+    // Echo switched off.
+    let saved = app
+        .put(
+            "/api/me/model-priority",
+            &alice,
+            json!([{ "model": TEST_MODEL, "enabled": true }, { "model": "echo", "enabled": false }]),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json);
+
+    let (_, first) = start_send(&app, &alice, "one", auto()).await;
+    let (a1, m1) = next_request(&mut gpu_conn).await;
+    let (conv, second) = start_send(&app, &alice, "two", auto()).await;
+    let reply = leaf(&app, &alice, &conv).await;
+    queue_of(&app, &reply).await;
+
+    // Echo goes first now, and a client with it connects. The queued job
+    // still has its snapshot (the test model only), so it waits.
+    app.put(
+        "/api/me/model-priority",
+        &alice,
+        json!([{ "model": "echo", "enabled": true }, { "model": TEST_MODEL, "enabled": true }]),
+    )
+    .await;
+    let laptop = app.enroll(&alice, "laptop").await;
+    let mut laptop_conn = app.connect(&laptop);
+    nothing_sent(&mut laptop_conn).await;
+
+    echo(&app, &gpu_conn, &a1, &m1);
+    assert_eq!(ending(&first.await.unwrap()).1["status"], "completed");
+    let (a2, m2) = next_request(&mut gpu_conn).await;
+    echo(&app, &gpu_conn, &a2, &m2);
+    assert_eq!(ending(&second.await.unwrap()).1["status"], "completed");
+    assert_eq!(message(&app, &alice, &conv, &reply).await["model"], TEST_MODEL);
+
+    // A new one follows the new list.
+    let (_, third) = start_send(&app, &alice, "three", auto()).await;
+    let (a3, m3) = next_request(&mut laptop_conn).await;
+    echo(&app, &laptop_conn, &a3, &m3);
+    assert_eq!(ending(&third.await.unwrap()).1["status"], "completed");
+}
+
+#[tokio::test]
+async fn auto_needs_an_enabled_model_on_a_client() {
+    let (app, alice, _, _conn) = alice_with_a_client(&[]).await;
+    app.put(
+        "/api/me/model-priority",
+        &alice,
+        json!([{ "model": "echo", "enabled": false }]),
+    )
+    .await;
+    // The test model is enabled but on no client; echo is on one but off.
+    let conversation = new_id();
+    let r = app
+        .post(
+            &format!("/api/conversations/{conversation}/messages"),
+            Some(&alice),
+            json!({ "content": "hi", "parent_id": null, "target": auto() }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(
+        r.error(),
+        "None of the models in your Auto list are on your clients right now."
+    );
+    assert_eq!(
+        app.get(&format!("/api/conversations/{conversation}"), &alice)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(app.get("/api/jobs", &alice).await.json["jobs"], json!([]));
+}
+
+#[tokio::test]
+async fn a_requeued_auto_job_is_placed_again_from_the_top_of_its_list() {
+    let (app, alice, [gpu, _], [mut gpu_conn, mut laptop]) = alice_with_gpu_and_laptop().await;
+    let (conv, reader) = start_send(&app, &alice, "hello", auto()).await;
+    let (attempt, _) = next_request(&mut gpu_conn).await;
+    chunk(&app, &gpu_conn, &attempt, "partial");
+    // The GPU machine goes away: the reply goes back to the queue and is
+    // placed again from the top, which now means echo on the laptop.
+    app.disconnect(&gpu, &gpu_conn);
+    let (a2, m2) = next_request(&mut laptop).await;
+    echo(&app, &laptop, &a2, &m2);
+    let events = reader.await.unwrap();
+    assert_eq!(ending(&events).1["status"], "completed");
+    assert_eq!(streamed_text(&events), "hello");
+    let reply = leaf(&app, &alice, &conv).await;
+    assert_eq!(attempt_models(&app, &alice, &reply).await, vec![TEST_MODEL, "echo"]);
+    assert_eq!(message(&app, &alice, &conv, &reply).await["model"], "echo");
+}
+
+/// A user's priority list as (model, enabled), in order.
+async fn priority_list(app: &TestApp, cookie: &str) -> Vec<(String, bool)> {
+    let r = app.get("/api/me/model-priority", cookie).await;
+    assert_eq!(r.status, StatusCode::OK);
+    r.json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["model"].as_str().unwrap().to_string(),
+                m["enabled"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_priority_list_saves_resets_and_takes_in_new_catalog_entries() {
+    let (app, alice, _, _conn) = alice_with_a_client(&[]).await;
+    let pairs =
+        |list: &[(&str, bool)]| -> Vec<(String, bool)> { list.iter().map(|(m, e)| (m.to_string(), *e)).collect() };
+    assert_eq!(
+        priority_list(&app, &alice).await,
+        pairs(&[(TEST_MODEL, true), ("echo", true)])
+    );
+    let first = app.get("/api/me/model-priority", &alice).await.json[1].clone();
+    assert_eq!(
+        first,
+        json!({ "model": "echo", "model_name": "Echo (test model)", "enabled": true, "offered": true, "free": true })
+    );
+
+    let saved = app
+        .put(
+            "/api/me/model-priority",
+            &alice,
+            json!([{ "model": "echo", "enabled": true }, { "model": TEST_MODEL, "enabled": false }]),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK);
+    assert_eq!(saved.json[0]["model"], "echo");
+    assert_eq!(
+        priority_list(&app, &alice).await,
+        pairs(&[("echo", true), (TEST_MODEL, false)])
+    );
+
+    for bad in [
+        json!([{ "model": "nope", "enabled": true }]),
+        json!([{ "model": "echo", "enabled": true }, { "model": "echo", "enabled": false }]),
+        json!([{ "model": "echo" }]),
+    ] {
+        let r = app.put("/api/me/model-priority", &alice, bad.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert_eq!(
+        priority_list(&app, &alice).await,
+        pairs(&[("echo", true), (TEST_MODEL, false)]),
+        "unchanged"
+    );
+
+    // Another user's list is their own.
+    let bob = app.signup("bob").await;
+    assert_eq!(
+        app.get("/api/me/model-priority", &bob).await.json[0]["model"],
+        TEST_MODEL
+    );
+
+    // A new catalog entry (a bigger model) appears at its default place:
+    // first, ahead of what Alice ordered.
+    let mut settings = settings(&[]);
+    let mut big = settings.test_model.clone();
+    big.id = "big-7b".into();
+    big.display_name = "Big 7B".into();
+    big.meta.parameters = Some("7B".into());
+    settings.catalog_extra.push(big);
+    let restarted = start(app.state.db.clone(), settings);
+    assert_eq!(
+        priority_list(&restarted, &alice).await,
+        pairs(&[("big-7b", true), ("echo", true), (TEST_MODEL, false)])
+    );
+
+    let reset = restarted.delete("/api/me/model-priority", &alice).await;
+    assert_eq!(reset.status, StatusCode::OK);
+    assert_eq!(
+        priority_list(&restarted, &alice).await,
+        pairs(&[("big-7b", true), (TEST_MODEL, true), ("echo", true)])
+    );
 }

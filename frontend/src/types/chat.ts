@@ -41,6 +41,8 @@ export interface ChatMessage {
   requeue?: RequeueNotice | null
   /** Extra facts about a reply: its usage (tokens, speed, what ran it) and history trimming. */
   meta?: MessageMeta | null
+  /** What the reply's job was aimed at; null for user messages and replies from before the job queue. */
+  target_kind?: TargetKind | null
 }
 
 /** Where a loaded model runs; mirrors `RunInfo` in protocol/src/models.rs. */
@@ -89,16 +91,27 @@ export interface ConversationPage {
 }
 
 /**
- * Who should answer: one client, or "any of my clients" that offers the
- * model (the next free one in the user's pool).
+ * Who should answer: one client; any client in the user's pool that offers
+ * the model (the next free one); or Auto, the best model in the user's
+ * priority list that a client in their pool can run right now.
  */
-export type Target = { kind: 'client'; client_id: string; model: string } | { kind: 'pool'; model: string }
+export type Target =
+  | { kind: 'client'; client_id: string; model: string }
+  | { kind: 'pool'; model: string }
+  | { kind: 'auto' }
+
+export type TargetKind = Target['kind']
 
 /** Whether two targets name the same thing. */
 export function sameTarget(a: Target, b: Target): boolean {
-  if (a.model !== b.model) return false
-  if (a.kind === 'client') return b.kind === 'client' && a.client_id === b.client_id
-  return b.kind === 'pool'
+  switch (a.kind) {
+    case 'auto':
+      return b.kind === 'auto'
+    case 'pool':
+      return b.kind === 'pool' && a.model === b.model
+    case 'client':
+      return b.kind === 'client' && a.client_id === b.client_id && a.model === b.model
+  }
 }
 
 /** Where a queued reply stands; mirrors `QueueInfo` in server/src/jobs/mod.rs. */
@@ -171,47 +184,97 @@ export type Backend = 'llama_cpp' | 'echo'
 /** A model's state on its client; mirrors `ModelState` in protocol/src/models.rs. */
 export type ModelState = 'downloading' | 'available' | 'loading' | 'loaded' | 'failed'
 
-/** "Any of my clients" for one model: an entry of `pools` in `GET /api/chat/models`. */
-export interface ChatPool {
+/** One model in the user's Auto priority list (`GET /api/me/model-priority`). */
+export interface PriorityItem {
+  model: string
+  model_name: string
+  /** Off: Auto never uses it. */
+  enabled: boolean
+  /** At least one connected client in the user's pool offers it. */
+  offered: boolean
+  /** One of those clients could take it right now. */
+  free: boolean
+}
+
+/** "Any client" for one model: an entry of `models` in `GET /api/chat/models`. */
+export interface PoolModel {
   /** The model's id, as a pool target names it. */
   model: string
   model_name: string
-  /** Connected clients in the user's pool that offer it. */
+  /** Connected clients in the user's pool that offer it, busy or not. */
   clients: number
+  /** How many of them could take it right now. */
+  free_clients: number
   /** How many of them have it loaded already. */
   loaded_on: number
+  /** Queued jobs that name it. */
+  queued: number
 }
 
-/** `GET /api/chat/models`. */
-export interface ChatModels {
-  pools: ChatPool[]
-  clients: ChatModel[]
-}
-
-/** One entry of `clients` in `GET /api/chat/models`: only models that can answer now. */
-export interface ChatModel {
-  client_id: string
-  /** The client's friendly name (or hostname). */
-  client_name: string
-  /** The model's id, as a target names it. */
+/** One model on a client, as the picker lists it. */
+export interface ClientModel {
   model: string
   model_name: string
   backend: Backend
   state: ModelState
 }
 
-/** The picker's heading for pool entries, and what a pooled choice is called. */
-export const POOL_LABEL = 'Any of my clients'
+/** A client the user can Use: an entry of `clients` in `GET /api/chat/models`. */
+export interface PickerClient {
+  client_id: string
+  /** Its friendly name (or hostname). */
+  client_name: string
+  owner: { user_id: string; username: string }
+  connected: boolean
+  /** No slot is free: a reply sent to it waits in the queue. */
+  busy: boolean
+  /** Queued replies pinned to it. */
+  queued_for: number
+  /** Its usable models; none while it's offline. */
+  models: ClientModel[]
+}
 
-/** One entry in a model picker. */
+/** `GET /api/chat/models`: the picker's three sections. */
+export interface ChatModels {
+  auto: { priority: PriorityItem[] }
+  models: PoolModel[]
+  clients: PickerClient[]
+}
+
+/** What a pooled choice is called next to its model: "Qwen2.5 7B · any client". */
+export const POOL_LABEL = 'any client'
+
+/** One selectable entry in a model picker. */
 export interface ModelOption {
-  /** `pool/${model}` or `${clientId}/${model}`: unique across clients offering the same model. */
+  /** `auto`, `pool/${model}` or `${clientId}/${model}`: unique across clients offering the same model. */
   id: string
   target: Target
-  /** The model's display name. */
+  /** "Auto", or the model's display name. */
   label: string
-  /** Which client hosts it, or "Any of my clients"; the picker groups by it. */
+  /** Which client hosts it, "any client", or empty for Auto. */
   detail: string
-  /** For a pool entry: how many clients offer it, and whether it's loaded anywhere. */
-  note?: string
+}
+
+/** Everything a picker shows, from `GET /api/chat/models`. */
+export interface ModelChoices {
+  /** Every selectable entry, Auto first. */
+  options: ModelOption[]
+  priority: PriorityItem[]
+  models: PoolModel[]
+  clients: PickerClient[]
+}
+
+/** The picker's button text: "Auto", "Qwen2.5 7B · any client" or "Qwen2.5 7B · lappy". */
+export function optionText(option: ModelOption): string {
+  return option.detail ? `${option.label} · ${option.detail}` : option.label
+}
+
+/** A model's display name, from anything the picker knows about it; its id otherwise. */
+export function modelName(choices: ModelChoices, model: string): string {
+  return (
+    choices.priority.find((p) => p.model === model)?.model_name ??
+    choices.models.find((p) => p.model === model)?.model_name ??
+    choices.clients.flatMap((c) => c.models).find((m) => m.model === model)?.model_name ??
+    model
+  )
 }

@@ -8,19 +8,25 @@ import {
   isActive,
   listChatModels,
   listConversations,
+  resetModelPriority,
   retryMessage,
+  saveModelPriority,
   sendMessage,
   streamMessage,
   updateConversation,
 } from '../api'
 import { useAuth } from '../auth/context'
+import type { PriorityControls } from '../components/chat/ModelMenu'
 import {
   POOL_LABEL,
   sameTarget,
   type ChatMessage,
+  type ChatModels,
   type Conversation,
   type ConversationSummary,
+  type ModelChoices,
   type ModelOption,
+  type PriorityItem,
   type ReplyEvent,
   type Target,
 } from '../types/chat'
@@ -53,8 +59,7 @@ interface State {
   open: Open | null
   /**
    * The user's pick, remembered per user. If it's gone from the model list
-   * (or there's none yet), the first entry is used instead: the first "any
-   * of my clients" one, when there is one.
+   * (or there's none yet), Auto is used instead.
    */
   modelId: string | null
 }
@@ -110,12 +115,14 @@ function temp(conversationId: string, role: 'user' | 'assistant', parentId: stri
     status: role === 'user' ? 'completed' : 'queued',
     error: null,
     attempts: 0,
-    // A pooled reply has no client until one is chosen for it.
+    // A pooled reply has no client until one is chosen for it, and an
+    // Auto one no model either.
     client_id: target?.target.kind === 'client' ? target.target.client_id : null,
     client_label: target?.target.kind === 'client' ? target.detail : null,
-    model: target?.target.model ?? null,
+    model: target && target.target.kind !== 'auto' ? target.target.model : null,
     created_at: now,
     completed_at: role === 'user' ? now : null,
+    target_kind: role === 'assistant' ? (target?.target.kind ?? null) : null,
   }
 }
 
@@ -306,46 +313,140 @@ function reducer(state: State, action: Action): State {
   }
 }
 
-/** "2 clients · loaded on 1": how many offer a pooled model, and whether it's warm anywhere. */
-function poolNote(clients: number, loadedOn: number): string {
-  const count = `${clients} client${clients === 1 ? '' : 's'}`
-  return loadedOn > 0 ? `${count} · loaded on ${loadedOn}` : `${count} · not loaded`
+/** The Auto entry: always there, and the default choice. */
+const AUTO_OPTION: ModelOption = { id: 'auto', target: { kind: 'auto' }, label: 'Auto', detail: '' }
+
+const NO_CHOICES: ModelChoices = { options: [AUTO_OPTION], priority: [], models: [], clients: [] }
+
+/** How long the Auto list waits after the last change before it's saved. */
+const PRIORITY_SAVE_DELAY_MS = 600
+
+/** Every selectable entry: Auto, then each pool model, then each model client by client. */
+function toChoices(list: ChatModels): ModelChoices {
+  return {
+    options: [
+      AUTO_OPTION,
+      ...list.models.map(
+        (m): ModelOption => ({
+          id: `pool/${m.model}`,
+          target: { kind: 'pool', model: m.model },
+          label: m.model_name,
+          detail: POOL_LABEL,
+        }),
+      ),
+      ...list.clients.flatMap((c) =>
+        c.models.map(
+          (m): ModelOption => ({
+            id: `${c.client_id}/${m.model}`,
+            target: { kind: 'client', client_id: c.client_id, model: m.model },
+            label: m.model_name,
+            detail: c.client_name,
+          }),
+        ),
+      ),
+    ],
+    priority: list.auto.priority,
+    models: list.models,
+    clients: list.clients,
+  }
+}
+
+/** The user's unsaved order and switches, with what the server says is offered and free now. */
+function keepEdits(edited: PriorityItem[], fresh: PriorityItem[]): PriorityItem[] {
+  return edited.map((item) => {
+    const now = fresh.find((f) => f.model === item.model)
+    return now ? { ...item, offered: now.offered, free: now.free } : item
+  })
 }
 
 /**
- * What the user can chat with, refetched on demand: an "any of my clients"
- * entry for each model their pool offers, then every model client by client.
+ * What the user can chat with, refetched on demand, and their Auto list,
+ * which saves itself (debounced) whenever it's edited.
  */
-function useModels(): [ModelOption[], () => void] {
-  const [models, setModels] = useState<ModelOption[]>([])
+function useModels(): [ModelChoices, () => void, PriorityControls] {
+  const [choices, setChoices] = useState<ModelChoices>(NO_CHOICES)
+  const [priorityError, setPriorityError] = useState<string | null>(null)
+  // The edit waiting to be saved, and saves still in flight: while either
+  // exists, a refresh mustn't put the old order back.
+  const unsaved = useRef<PriorityItem[] | null>(null)
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const inFlight = useRef(0)
+
   const refresh = useCallback(() => {
     listChatModels().then(
-      (list) =>
-        setModels([
-          ...list.pools.map(
-            (p): ModelOption => ({
-              id: `pool/${p.model}`,
-              target: { kind: 'pool', model: p.model },
-              label: p.model_name,
-              detail: POOL_LABEL,
-              note: poolNote(p.clients, p.loaded_on),
-            }),
-          ),
-          ...list.clients.map(
-            (m): ModelOption => ({
-              id: `${m.client_id}/${m.model}`,
-              target: { kind: 'client', client_id: m.client_id, model: m.model },
-              label: m.model_name,
-              detail: m.client_name,
-            }),
-          ),
-        ]),
+      (list) => {
+        const fresh = toChoices(list)
+        setChoices((current) =>
+          unsaved.current || inFlight.current > 0
+            ? { ...fresh, priority: keepEdits(current.priority, fresh.priority) }
+            : fresh,
+        )
+      },
       // Keep the last list: the picker still works if one refresh fails.
       (err: unknown) => console.error(`Couldn't load chat models: ${errorMessage(err)}`),
     )
   }, [])
   useEffect(refresh, [refresh])
-  return [models, refresh]
+
+  const save = useCallback(() => {
+    timer.current = null
+    const items = unsaved.current
+    unsaved.current = null
+    if (!items) return
+    inFlight.current += 1
+    saveModelPriority(items.map(({ model, enabled }) => ({ model, enabled })))
+      .then(
+        (saved) => {
+          // Only the latest save may replace what's on screen.
+          if (!unsaved.current && inFlight.current === 1) setChoices((c) => ({ ...c, priority: saved }))
+        },
+        (err: unknown) => setPriorityError(errorMessage(err)),
+      )
+      .finally(() => {
+        inFlight.current -= 1
+      })
+  }, [])
+
+  // Leaving the page doesn't lose an edit made just before.
+  useEffect(
+    () => () => {
+      if (timer.current) {
+        clearTimeout(timer.current)
+        save()
+      }
+    },
+    [save],
+  )
+
+  const onChange = useCallback(
+    (items: PriorityItem[]) => {
+      setChoices((c) => ({ ...c, priority: items }))
+      setPriorityError(null)
+      unsaved.current = items
+      if (timer.current) clearTimeout(timer.current)
+      timer.current = setTimeout(save, PRIORITY_SAVE_DELAY_MS)
+    },
+    [save],
+  )
+
+  const onReset = useCallback(() => {
+    if (timer.current) clearTimeout(timer.current)
+    timer.current = null
+    unsaved.current = null
+    setPriorityError(null)
+    inFlight.current += 1
+    resetModelPriority()
+      .then(
+        (list) => setChoices((c) => ({ ...c, priority: list })),
+        (err: unknown) => setPriorityError(errorMessage(err)),
+      )
+      .finally(() => {
+        inFlight.current -= 1
+      })
+  }, [])
+
+  const priority = useMemo(() => ({ onChange, onReset, error: priorityError }), [onChange, onReset, priorityError])
+  return [choices, refresh, priority]
 }
 
 export interface UseChat {
@@ -360,12 +461,14 @@ export interface UseChat {
   loadError: string | null
   /** The branch on screen, root first, with each message's siblings. */
   steps: BranchStep[]
-  models: ModelOption[]
-  /** The model a send would use, or null if there are none. */
-  model: ModelOption | null
+  choices: ModelChoices
+  /** What a send would use: the user's pick, or Auto. */
+  model: ModelOption
   selectModel: (id: string) => void
   /** Refetches the model list, e.g. when a picker opens. */
   refreshModels: () => void
+  /** Editing the Auto priority list. */
+  priority: PriorityControls
   /** A reply in this conversation is being generated: the composer shows Stop. */
   generating: boolean
   /** Stop is possible (the reply exists on the server yet). */
@@ -411,7 +514,7 @@ export function useChat(): UseChat {
     open: null,
     modelId: readStoredModel(userId),
   })
-  const [models, refreshModels] = useModels()
+  const [choices, refreshModels, priority] = useModels()
   const [error, setError] = useState<string | null>(null)
   // Bumped to make the reconnect effect look again after a stream ends.
   const [reconnects, setReconnects] = useState(0)
@@ -504,7 +607,7 @@ export function useChat(): UseChat {
     return null
   }, [byId])
 
-  const model = models.find((m) => m.id === state.modelId) ?? models[0] ?? null
+  const model = choices.options.find((m) => m.id === state.modelId) ?? AUTO_OPTION
 
   /**
    * Runs one request that creates a reply and streams it. `temps` are the
@@ -561,7 +664,6 @@ export function useChat(): UseChat {
 
   const send = useCallback(
     async (text: string): Promise<boolean> => {
-      if (!model) return false
       setError(null)
       const open = stateRef.current.open
       const conversationId = open?.id ?? uuid()
@@ -594,7 +696,7 @@ export function useChat(): UseChat {
       const open = stateRef.current.open
       if (!open || !replyMessage.parent_id) return
       setError(null)
-      const option = models.find((m) => sameTarget(m.target, target))
+      const option = choices.options.find((m) => sameTarget(m.target, target))
       const reply = temp(open.id, 'assistant', replyMessage.parent_id, '', option)
       const previousLeaf = open.activeLeafId
       dispatch({ type: 'upsert', conversationId: open.id, messages: [reply], leafId: reply.id })
@@ -607,7 +709,7 @@ export function useChat(): UseChat {
         sendMessage(open.id, { parent_id: parentId, target }, onEvent, signal),
       )
     },
-    [models, runReply],
+    [choices, runReply],
   )
 
   const edit = useCallback(
@@ -615,7 +717,7 @@ export function useChat(): UseChat {
       const open = stateRef.current.open
       if (!open) return
       setError(null)
-      const option = models.find((m) => sameTarget(m.target, target))
+      const option = choices.options.find((m) => sameTarget(m.target, target))
       const user = temp(open.id, 'user', message.parent_id, text)
       const reply = temp(open.id, 'assistant', user.id, '', option)
       const previousLeaf = open.activeLeafId
@@ -628,7 +730,7 @@ export function useChat(): UseChat {
         sendMessage(open.id, { content: text, parent_id: message.parent_id, target }, onEvent, signal),
       )
     },
-    [models, runReply],
+    [choices, runReply],
   )
 
   const retry = useCallback(
@@ -644,7 +746,7 @@ export function useChat(): UseChat {
         // Nobody has it until the queue places it.
         client_id: null,
         client_label: null,
-        ...(target && { model: target.model }),
+        ...(target && { model: target.kind === 'auto' ? null : target.model, target_kind: target.kind }),
       }
       dispatch({ type: 'upsert', conversationId: open.id, messages: [fresh] })
       const undo = () => dispatch({ type: 'upsert', conversationId: open.id, messages: [replyMessage] })
@@ -730,10 +832,11 @@ export function useChat(): UseChat {
     loading: openLoading,
     loadError: state.open?.loadError ?? null,
     steps,
-    models,
+    choices,
     model,
     selectModel,
     refreshModels,
+    priority,
     generating: activeReply !== null,
     canStop: activeReply !== null && !activeReply.id.startsWith(TEMP),
     stop,

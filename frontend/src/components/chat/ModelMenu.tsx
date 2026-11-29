@@ -1,66 +1,351 @@
+import {
+  DndContext,
+  KeyboardSensor,
+  PointerSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+  type Announcements,
+  type DragEndEvent,
+} from '@dnd-kit/core'
+import { SortableContext, arrayMove, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
+import { CSS } from '@dnd-kit/utilities'
+import AutoAwesomeIcon from '@mui/icons-material/AutoAwesome'
 import CheckIcon from '@mui/icons-material/Check'
+import DragIndicatorIcon from '@mui/icons-material/DragIndicator'
+import Alert from '@mui/material/Alert'
+import Box from '@mui/material/Box'
+import Button from '@mui/material/Button'
+import IconButton from '@mui/material/IconButton'
+import List from '@mui/material/List'
+import ListItem from '@mui/material/ListItem'
+import ListItemButton from '@mui/material/ListItemButton'
 import ListItemIcon from '@mui/material/ListItemIcon'
 import ListItemText from '@mui/material/ListItemText'
 import ListSubheader from '@mui/material/ListSubheader'
-import Menu from '@mui/material/Menu'
-import MenuItem from '@mui/material/MenuItem'
-import type { ModelOption } from '../../types/chat'
+import Popover from '@mui/material/Popover'
+import Switch from '@mui/material/Switch'
+import Typography from '@mui/material/Typography'
+import type { ReactNode } from 'react'
+import { useAuth } from '../../auth/context'
+import type { ModelChoices, ModelOption, PickerClient, PoolModel, PriorityItem } from '../../types/chat'
+
+/** Editing the Auto priority list from the picker. */
+export interface PriorityControls {
+  /** The new order and switches; saved straight away (debounced). */
+  onChange: (items: PriorityItem[]) => void
+  onReset: () => void
+  /** The last save failed. */
+  error: string | null
+}
 
 interface Props {
   anchor: HTMLElement | null
   onClose: () => void
-  models: ModelOption[]
+  choices: ModelChoices
   selectedId: string | null
-  onPick: (model: ModelOption) => void
+  onPick: (option: ModelOption) => void
   /** e.g. "Retry with". */
   heading?: string
   /** Opens upward, for pickers at the bottom of the page. */
   upward?: boolean
+  /** Shows the Auto list, draggable. Left out (Retry with), only the Auto row is shown. */
+  priority?: PriorityControls
 }
 
-/**
- * The models the user can chat with, to pick one for an action: "any of my
- * clients" entries first, then each client's.
- */
-export default function ModelMenu({ anchor, onClose, models, selectedId, onPick, heading, upward = false }: Props) {
+/** What Auto would do with a reply sent now. */
+function autoNote(priority: PriorityItem[]): string {
+  const enabled = priority.filter((p) => p.enabled)
+  const next = enabled.find((p) => p.free)
+  if (next) return `Next: ${next.model_name}`
+  if (enabled.some((p) => p.offered)) return 'All busy: waits for a free client'
+  return 'None of these models are on your clients'
+}
+
+/** "2 clients · busy (1 queued)". */
+function poolNote(m: PoolModel): string {
+  const count = `${m.clients} client${m.clients === 1 ? '' : 's'}`
+  if (m.free_clients === 0) return `${count} · busy${m.queued > 0 ? ` (${m.queued} queued)` : ''}`
+  return `${count} · ${m.loaded_on > 0 ? 'loaded' : 'free'}`
+}
+
+/** "idle", "busy (2 queued)" or "offline". */
+function clientStatus(c: PickerClient): string {
+  if (!c.connected) return 'offline'
+  if (!c.busy) return 'idle'
+  return c.queued_for > 0 ? `busy (${c.queued_for} queued)` : 'busy'
+}
+
+function PriorityRow({ item, onToggle }: { item: PriorityItem; onToggle: (enabled: boolean) => void }) {
+  const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
+    id: item.model,
+  })
+  const state = !item.offered ? 'not on your clients' : item.free ? 'free now' : 'busy'
   return (
-    <Menu
+    <ListItem
+      ref={setNodeRef}
+      dense
+      disableGutters
+      sx={{
+        pl: 1,
+        pr: 1,
+        // Vertical only: the list never moves sideways.
+        transform: CSS.Translate.toString(transform && { ...transform, x: 0 }),
+        transition,
+        position: 'relative',
+        zIndex: isDragging ? 1 : 'auto',
+        bgcolor: isDragging ? 'action.selected' : undefined,
+      }}
+    >
+      <IconButton
+        ref={setActivatorNodeRef}
+        {...attributes}
+        {...listeners}
+        aria-label={`Reorder ${item.model_name}`}
+        // Big enough to touch, and the page doesn't scroll while dragging it.
+        sx={{ cursor: 'grab', touchAction: 'none', width: 44, height: 44, flexShrink: 0 }}
+      >
+        <DragIndicatorIcon />
+      </IconButton>
+      <ListItemText
+        primary={item.model_name}
+        secondary={state}
+        sx={{ opacity: item.offered && item.enabled ? 1 : 0.55, minWidth: 0, ml: 0.5 }}
+        slotProps={{ primary: { noWrap: true }, secondary: { noWrap: true } }}
+      />
+      <Switch
+        edge="end"
+        checked={item.enabled}
+        onChange={(e) => onToggle(e.target.checked)}
+        slotProps={{ input: { 'aria-label': `Use ${item.model_name} for Auto` } }}
+      />
+    </ListItem>
+  )
+}
+
+/** The Auto priority list: drag (or pick up with Space and move with the arrow keys) to reorder. */
+function PriorityList({ items, controls }: { items: PriorityItem[]; controls: PriorityControls }) {
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  )
+  const name = (id: string | number) => items.find((i) => i.model === id)?.model_name ?? String(id)
+  const position = (id: string | number) => items.findIndex((i) => i.model === id) + 1
+  const announcements: Announcements = {
+    onDragStart: ({ active }) => `Picked up ${name(active.id)}, position ${position(active.id)} of ${items.length}.`,
+    onDragOver: ({ active, over }) => (over ? `${name(active.id)} is over position ${position(over.id)}.` : undefined),
+    onDragEnd: ({ active, over }) =>
+      over ? `${name(active.id)} dropped at position ${position(over.id)}.` : `${name(active.id)} dropped.`,
+    onDragCancel: ({ active }) => `Reordering cancelled. ${name(active.id)} is back where it was.`,
+  }
+  const onDragEnd = ({ active, over }: DragEndEvent) => {
+    if (!over || active.id === over.id) return
+    const from = items.findIndex((i) => i.model === active.id)
+    const to = items.findIndex((i) => i.model === over.id)
+    if (from >= 0 && to >= 0) controls.onChange(arrayMove(items, from, to))
+  }
+  return (
+    <DndContext
+      sensors={sensors}
+      collisionDetection={closestCenter}
+      onDragEnd={onDragEnd}
+      accessibility={{
+        announcements,
+        screenReaderInstructions: {
+          draggable: 'To reorder, press Space or Enter to pick it up, the arrow keys to move it, and Space or Enter again to drop it. Escape cancels.',
+        },
+      }}
+    >
+      <SortableContext items={items.map((i) => i.model)} strategy={verticalListSortingStrategy}>
+        <List dense disablePadding aria-label="Auto priority list, most capable first">
+          {items.map((item) => (
+            <PriorityRow
+              key={item.model}
+              item={item}
+              onToggle={(enabled) =>
+                controls.onChange(items.map((i) => (i.model === item.model ? { ...i, enabled } : i)))
+              }
+            />
+          ))}
+        </List>
+      </SortableContext>
+    </DndContext>
+  )
+}
+
+function Choice({
+  option,
+  selected,
+  primary,
+  secondary,
+  indent = false,
+  icon,
+  onPick,
+}: {
+  option: ModelOption
+  selected: boolean
+  primary: string
+  secondary?: string
+  indent?: boolean
+  icon?: ReactNode
+  onPick: (option: ModelOption) => void
+}) {
+  return (
+    <ListItemButton selected={selected} onClick={() => onPick(option)} sx={{ pl: indent ? 4 : 2 }}>
+      <ListItemIcon sx={{ minWidth: 32 }}>{selected ? <CheckIcon fontSize="small" /> : icon}</ListItemIcon>
+      <ListItemText
+        primary={primary}
+        secondary={secondary}
+        sx={{ minWidth: 0 }}
+        slotProps={{ primary: { noWrap: true }, secondary: { noWrap: true } }}
+      />
+    </ListItemButton>
+  )
+}
+
+const subheader = { lineHeight: 2.5, bgcolor: 'background.paper' }
+
+/**
+ * What a reply can be sent to, in three sections: Auto (with the user's
+ * priority list), each model across their pool ("any client"), and each
+ * client they can use. Busy entries are listed and selectable: sending to
+ * them queues.
+ */
+export default function ModelMenu({
+  anchor,
+  onClose,
+  choices,
+  selectedId,
+  onPick,
+  heading,
+  upward = false,
+  priority,
+}: Props) {
+  const me = useAuth().user?.id
+  const option = (id: string) => choices.options.find((o) => o.id === id)
+  const pick = (o: ModelOption) => {
+    onPick(o)
+    onClose()
+  }
+  const auto = option('auto')
+
+  return (
+    <Popover
       anchorEl={anchor}
       open={anchor !== null}
       onClose={onClose}
       anchorOrigin={{ vertical: upward ? 'top' : 'bottom', horizontal: 'left' }}
       transformOrigin={{ vertical: upward ? 'bottom' : 'top', horizontal: 'left' }}
+      slotProps={{
+        paper: {
+          // Scrolls inside itself, and never wider than a phone.
+          sx: { width: 'min(380px, calc(100vw - 32px))', maxHeight: 'min(75vh, 640px)', overflowY: 'auto' },
+        },
+      }}
     >
-      {heading && <ListSubheader sx={{ lineHeight: 2.5 }}>{heading}</ListSubheader>}
-      {models.length === 0 && (
-        <MenuItem disabled>No models available: connect a client, or install one from Clients</MenuItem>
-      )}
-      {models.flatMap((m, i) => {
-        // The list comes sorted: pool entries, then client by client. A new
-        // heading starts a new group.
-        const group = i === 0 || models[i - 1].detail !== m.detail
-        const item = (
-          <MenuItem
-            key={m.id}
-            selected={m.id === selectedId}
-            onClick={() => {
-              onPick(m)
-              onClose()
-            }}
-          >
-            <ListItemIcon>{m.id === selectedId && <CheckIcon fontSize="small" />}</ListItemIcon>
-            <ListItemText primary={m.label} secondary={m.note} />
-          </MenuItem>
-        )
-        return group
-          ? [
-              <ListSubheader key={`group-${m.id}`} sx={{ lineHeight: 2.5 }}>
-                {m.detail}
-              </ListSubheader>,
-              item,
-            ]
-          : [item]
-      })}
-    </Menu>
+      <List dense disablePadding>
+        {heading && <ListSubheader sx={subheader}>{heading}</ListSubheader>}
+
+        <ListSubheader sx={subheader}>Auto</ListSubheader>
+        {auto && (
+          <Choice
+            option={auto}
+            selected={selectedId === 'auto'}
+            primary="Auto"
+            secondary={autoNote(choices.priority)}
+            icon={<AutoAwesomeIcon fontSize="small" color="action" />}
+            onPick={pick}
+          />
+        )}
+        {priority && choices.priority.length > 0 && (
+          <Box sx={{ pb: 0.5 }}>
+            <PriorityList items={choices.priority} controls={priority} />
+            <Box sx={{ px: 2 }}>
+              <Button size="small" onClick={priority.onReset}>
+                Reset to defaults
+              </Button>
+            </Box>
+            {priority.error && (
+              <Alert severity="error" sx={{ mx: 1, my: 0.5 }}>
+                Couldn't save the Auto list: {priority.error}
+              </Alert>
+            )}
+          </Box>
+        )}
+
+        <ListSubheader sx={subheader}>Models</ListSubheader>
+        {choices.models.length === 0 && (
+          <ListItem>
+            <Typography variant="body2" color="text.secondary">
+              None of your clients has a model ready.
+            </Typography>
+          </ListItem>
+        )}
+        {choices.models.map((m) => {
+          const o = option(`pool/${m.model}`)
+          return (
+            o && (
+              <Choice
+                key={o.id}
+                option={o}
+                selected={selectedId === o.id}
+                primary={m.model_name}
+                secondary={poolNote(m)}
+                onPick={pick}
+              />
+            )
+          )
+        })}
+
+        <ListSubheader sx={subheader}>Clients</ListSubheader>
+        {choices.clients.length === 0 && (
+          <ListItem>
+            <Typography variant="body2" color="text.secondary">
+              No clients yet: add one from Clients.
+            </Typography>
+          </ListItem>
+        )}
+        {choices.clients.map((c) => (
+          <Box key={c.client_id} component="li" sx={{ listStyle: 'none', opacity: c.connected ? 1 : 0.55 }}>
+            <List dense disablePadding aria-label={c.client_name}>
+              <ListItem sx={{ py: 0.25 }}>
+                <ListItemText
+                  primary={c.client_name}
+                  secondary={c.owner.user_id === me ? undefined : `${c.owner.username}'s`}
+                  slotProps={{ primary: { noWrap: true, sx: { fontWeight: 500 } } }}
+                  sx={{ minWidth: 0 }}
+                />
+                <Typography variant="caption" color="text.secondary" sx={{ ml: 1, flexShrink: 0 }}>
+                  {clientStatus(c)}
+                </Typography>
+              </ListItem>
+              {c.models.map((m) => {
+                const o = option(`${c.client_id}/${m.model}`)
+                return (
+                  o && (
+                    <Choice
+                      key={o.id}
+                      option={o}
+                      selected={selectedId === o.id}
+                      primary={m.model_name}
+                      secondary={m.state === 'loaded' ? 'loaded' : undefined}
+                      indent
+                      onPick={pick}
+                    />
+                  )
+                )
+              })}
+              {c.connected && c.models.length === 0 && (
+                <ListItem sx={{ pl: 4 }}>
+                  <Typography variant="body2" color="text.secondary">
+                    No models ready
+                  </Typography>
+                </ListItem>
+              )}
+            </List>
+          </Box>
+        ))}
+      </List>
+    </Popover>
   )
 }

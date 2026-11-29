@@ -1,6 +1,12 @@
 //! Every authorization decision about clients, in one place. Handlers ask
 //! here; they never compare owners or roles themselves.
 //!
+//! Access decides **where** a job may run, never **whether** it can jump the
+//! queue. The admin may use and pool every client, but the admin's jobs wait
+//! in the same FIFO queue as everyone else's, never pre-empt a running
+//! attempt, and take a client only when it has a free slot. Nothing in the
+//! scheduler looks at the role.
+//!
 //! Lending a client to another user (not built yet) slots in as:
 //! - a `Borrower(GrantId)` variant of [`ClientAccess`] that allows `View`,
 //!   `Use` and `Pool` but not `Manage`;
@@ -29,10 +35,10 @@ pub enum ClientAction {
     View,
     /// Chat with it.
     Use,
-    /// Have it take the user's pooled jobs ("any of my clients"). Narrower
-    /// than `Use`: the admin may Use anyone's client directly, but a pooled
-    /// job must never land on a volunteer's machine just because the
-    /// admin's own clients are busy.
+    /// Have it take the user's pooled and Auto jobs ("any client"). An
+    /// ordinary user's pool is their own clients; the admin's is every
+    /// client in the deployment. Kept apart from `Use` because borrowers
+    /// (later) may not pool everything they can use.
     Pool,
     /// Rename or delete it.
     Manage,
@@ -52,8 +58,7 @@ pub fn client_access(user: &User, client: &ClientListRow) -> Option<ClientAccess
 pub fn allows(access: ClientAccess, action: ClientAction) -> bool {
     match (access, action) {
         (ClientAccess::Owner, _) => true,
-        // The admin's pool is the admin's own clients.
-        (ClientAccess::Admin, ClientAction::Pool) => false,
+        // The admin has access to everything, pooling included.
         (ClientAccess::Admin, _) => true,
         // (ClientAccess::Borrower(_), ClientAction::View | ClientAction::Use | ClientAction::Pool) => true,
         // (ClientAccess::Borrower(_), ClientAction::Manage) => false,
@@ -200,18 +205,22 @@ mod tests {
     }
 
     #[test]
-    fn admins_and_owners_may_do_everything_but_the_admin_pools_only_their_own() {
+    fn admins_and_owners_may_do_everything() {
         for access in [ClientAccess::Admin, ClientAccess::Owner] {
-            for action in [ClientAction::View, ClientAction::Use, ClientAction::Manage] {
+            for action in [
+                ClientAction::View,
+                ClientAction::Use,
+                ClientAction::Pool,
+                ClientAction::Manage,
+            ] {
                 assert!(allows(access, action));
             }
         }
-        assert!(allows(ClientAccess::Owner, ClientAction::Pool));
-        assert!(!allows(ClientAccess::Admin, ClientAction::Pool));
+        assert!(allows(ClientAccess::Admin, ClientAction::Pool));
     }
 
     #[test]
-    fn a_pool_is_the_users_own_clients_even_for_the_admin() {
+    fn a_pool_is_the_users_own_clients_and_every_client_for_the_admin() {
         let db = memory_db();
         let admin_id = add_user(&db, "admin", "admin");
         let alice_id = add_user(&db, "alice", "user");
@@ -228,10 +237,9 @@ mod tests {
                 ids
             };
             let admins = placement_clients(c, &admin_id)?.unwrap();
-            // The admin may send a job straight to Alice's client, but
-            // "any of my clients" means the admin's own.
+            // The admin may send a job straight to Alice's client, and pool it.
             assert_eq!(pool(admins.clone(), false), vec!["a1", "z1"]);
-            assert_eq!(pool(admins, true), vec!["z1"]);
+            assert_eq!(pool(admins, true), vec!["a1", "z1"]);
             let alices = placement_clients(c, &alice_id)?.unwrap();
             assert_eq!(alices.len(), 1, "other people's clients aren't even listed");
             assert_eq!(pool(alices, true), vec!["a1"]);

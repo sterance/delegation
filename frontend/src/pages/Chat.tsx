@@ -112,7 +112,7 @@ export default function Chat() {
           steps={chat.steps}
           loading={chat.loading}
           loadError={chat.loadError}
-          models={chat.models}
+          choices={chat.choices}
           model={chat.model}
           busy={chat.generating}
           onRetry={chat.retry}
@@ -131,15 +131,15 @@ export default function Chat() {
             )}
             <Composer
               onSend={chat.send}
-              // No model: nowhere to send it.
-              disabled={chat.model === null || chat.loading}
+              disabled={chat.loading}
               generating={chat.generating}
               canStop={chat.canStop}
               onStop={chat.stop}
-              models={chat.models}
-              modelId={chat.model?.id ?? null}
+              choices={chat.choices}
+              modelId={chat.model.id}
               onSelectModel={chat.selectModel}
               onOpenModels={chat.refreshModels}
+              priority={chat.priority}
             />
           </Box>
         </Box>

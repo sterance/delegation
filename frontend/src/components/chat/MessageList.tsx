@@ -13,7 +13,7 @@ import Tooltip from '@mui/material/Tooltip'
 import Typography from '@mui/material/Typography'
 import { useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { isActive } from '../../api'
-import type { ChatMessage, ModelOption, RequeueNotice, Target } from '../../types/chat'
+import { modelName, type ChatMessage, type ModelChoices, type ModelOption, type RequeueNotice, type Target } from '../../types/chat'
 import type { BranchStep } from '../../utils/tree'
 import BranchSwitcher from './BranchSwitcher'
 import ModelMenu from './ModelMenu'
@@ -25,9 +25,9 @@ const STICK_THRESHOLD_PX = 48
 export const CHAT_COLUMN_MAX_WIDTH = 768
 
 export interface MessageActions {
-  models: ModelOption[]
-  /** The composer's model: what Regenerate and Edit use unless another is picked. */
-  model: ModelOption | null
+  choices: ModelChoices
+  /** The composer's choice: what Regenerate and Edit use unless another is picked. */
+  model: ModelOption
   /** A reply is being generated: nothing else can start one. */
   busy: boolean
   onRetry: (reply: ChatMessage, target: Target | null) => void
@@ -38,10 +38,16 @@ export interface MessageActions {
   onOpenModels: () => void
 }
 
-/** The option for the client and model that answered this reply, if it's still available. */
-function optionFor(models: ModelOption[], m: ChatMessage): ModelOption | null {
+/**
+ * The option this reply was sent with, if it's still available: Auto, the
+ * model across the pool, or the client and model that answered.
+ */
+function optionFor(choices: ModelChoices, m: ChatMessage): ModelOption | null {
+  const { options } = choices
+  if (m.target_kind === 'auto') return options.find((o) => o.target.kind === 'auto') ?? null
+  if (m.target_kind === 'pool') return options.find((o) => o.target.kind === 'pool' && o.target.model === m.model) ?? null
   return (
-    models.find((o) => o.target.kind === 'client' && o.target.client_id === m.client_id && o.target.model === m.model) ??
+    options.find((o) => o.target.kind === 'client' && o.target.client_id === m.client_id && o.target.model === m.model) ??
     null
   )
 }
@@ -49,10 +55,10 @@ function optionFor(models: ModelOption[], m: ChatMessage): ModelOption | null {
 function UserMessage({ step, actions }: { step: BranchStep; actions: MessageActions }) {
   const { message } = step
   const [draft, setDraft] = useState<string | null>(null)
-  const canSave = draft !== null && draft.trim().length > 0 && !actions.busy && actions.model !== null
+  const canSave = draft !== null && draft.trim().length > 0 && !actions.busy
 
   const save = () => {
-    if (!canSave || !actions.model) return
+    if (!canSave) return
     actions.onEdit(message, draft.trim(), actions.model.target)
     setDraft(null)
   }
@@ -212,12 +218,11 @@ function AssistantMessage({ step, actions }: { step: BranchStep; actions: Messag
   const [menu, setMenu] = useState<{ anchor: HTMLElement; kind: 'retry' | 'regenerate' } | null>(null)
   const active = isActive(message.status)
   const retryable = message.status === 'failed' || message.status === 'orphaned'
-  // The display name while that model is still offered; the stored id otherwise.
-  const modelName =
-    optionFor(actions.models, message)?.label ??
-    actions.models.find((o) => o.target.model === message.model)?.label ??
-    message.model
-  const answeredBy = [modelName, message.client_label].filter(Boolean).join(' · ')
+  // The display name while the picker knows the model; the stored id otherwise.
+  const name = message.model ? modelName(actions.choices, message.model) : null
+  // "Auto → Qwen2.5 7B · gaming-pc": a reply that ran under Auto says so.
+  const model = message.target_kind === 'auto' ? (name ? `Auto → ${name}` : 'Auto') : name
+  const answeredBy = [model, message.client_label].filter(Boolean).join(' · ')
   const speed = speedText(message)
   const openMenu = (anchor: HTMLElement, kind: 'retry' | 'regenerate') => {
     actions.onOpenModels()
@@ -304,9 +309,9 @@ function AssistantMessage({ step, actions }: { step: BranchStep; actions: Messag
       <ModelMenu
         anchor={menu?.anchor ?? null}
         onClose={() => setMenu(null)}
-        models={actions.models}
+        choices={actions.choices}
         heading={menu?.kind === 'retry' ? 'Retry with' : 'Regenerate with'}
-        selectedId={menu?.kind === 'retry' ? (optionFor(actions.models, message)?.id ?? null) : (actions.model?.id ?? null)}
+        selectedId={menu?.kind === 'retry' ? (optionFor(actions.choices, message)?.id ?? null) : actions.model.id}
         onPick={(m) => {
           if (menu?.kind === 'retry') actions.onRetry(message, m.target)
           else actions.onRegenerate(message, m.target)

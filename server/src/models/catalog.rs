@@ -37,6 +37,11 @@ impl Catalog {
         }
     }
 
+    #[cfg(test)]
+    pub fn from_entries(entries: Vec<ModelSpec>) -> Catalog {
+        Catalog { entries }
+    }
+
     pub fn get(&self, id: &str) -> Option<&ModelSpec> {
         self.entries.iter().find(|e| e.id == id)
     }

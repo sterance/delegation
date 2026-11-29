@@ -11,6 +11,7 @@
 
 pub mod catalog;
 pub mod commands;
+pub mod priority;
 
 use crate::access::{self, ClientAction};
 use crate::auth::CurrentUser;

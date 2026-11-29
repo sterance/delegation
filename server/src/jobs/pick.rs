@@ -2,6 +2,7 @@
 //! rules can be tested without clients, sockets or a database.
 
 use protocol::ModelState;
+use std::collections::HashMap;
 use std::time::Instant;
 
 /// A client the scheduler is considering for one job.
@@ -63,6 +64,27 @@ pub fn pick<'a>(avoid: Option<&str>, max_concurrent: usize, candidates: &'a [Can
                 .then(a.client_id.cmp(&b.client_id))
         })
         .map(|(c, _)| c.client_id.as_str())
+}
+
+/// The model and client to place an Auto job on: the first of `models`
+/// (best first) that has an eligible client free right now, and on it the
+/// client [`pick`] would choose. Capability comes before warmth: a cold
+/// client with a better model beats a warm one with a worse model. If none
+/// is free, None, and the job waits; it takes the first that frees up,
+/// whichever it is ("the best available now", not "wait for the best").
+///
+/// `by_model` has, for each model, the clients the job may use, each
+/// described for that model. A pool job is the same call with one model.
+pub fn pick_auto<'a>(
+    avoid: Option<&str>,
+    max_concurrent: usize,
+    models: &'a [String],
+    by_model: &'a HashMap<String, Vec<Candidate>>,
+) -> Option<(&'a str, &'a str)> {
+    models.iter().find_map(|model| {
+        let candidates = by_model.get(model)?;
+        pick(avoid, max_concurrent, candidates).map(|client| (model.as_str(), client))
+    })
 }
 
 #[cfg(test)]
@@ -178,5 +200,102 @@ mod tests {
         assert_eq!(pick(None, 1, &[recent, earlier]), Some("b"));
         let (x, y) = (candidate("y", ModelState::Loaded), candidate("x", ModelState::Loaded));
         assert_eq!(pick(None, 1, &[x, y]), Some("x"), "deterministic");
+    }
+
+    fn models(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|m| m.to_string()).collect()
+    }
+
+    #[test]
+    fn auto_takes_the_first_candidate_with_a_free_client() {
+        let by_model = HashMap::from([
+            ("big".to_string(), vec![candidate("gpu", ModelState::Available)]),
+            ("small".to_string(), vec![candidate("laptop", ModelState::Available)]),
+        ]);
+        let list = models(&["big", "small"]);
+        assert_eq!(pick_auto(None, 1, &list, &by_model), Some(("big", "gpu")));
+        let reversed = models(&["small", "big"]);
+        assert_eq!(pick_auto(None, 1, &reversed, &by_model), Some(("small", "laptop")));
+        assert_eq!(pick_auto(None, 1, &[], &by_model), None);
+    }
+
+    #[test]
+    fn auto_prefers_a_cold_better_model_over_a_warm_worse_one() {
+        let by_model = HashMap::from([
+            ("big".to_string(), vec![candidate("gpu", ModelState::Available)]),
+            ("small".to_string(), vec![candidate("laptop", ModelState::Loaded)]),
+        ]);
+        assert_eq!(
+            pick_auto(None, 1, &models(&["big", "small"]), &by_model),
+            Some(("big", "gpu"))
+        );
+        // Within one model, warm still wins.
+        let by_model = HashMap::from([(
+            "big".to_string(),
+            vec![
+                candidate("cold", ModelState::Available),
+                candidate("warm", ModelState::Loaded),
+            ],
+        )]);
+        assert_eq!(pick_auto(None, 1, &models(&["big"]), &by_model), Some(("big", "warm")));
+    }
+
+    #[test]
+    fn auto_falls_to_a_lower_model_when_the_higher_ones_are_busy() {
+        let busy = Candidate {
+            active: 1,
+            ..candidate("gpu", ModelState::Loaded)
+        };
+        let mut by_model = HashMap::from([
+            ("big".to_string(), vec![busy.clone()]),
+            (
+                "medium".to_string(),
+                vec![Candidate {
+                    busy_with_another_model: true,
+                    ..candidate("gpu", ModelState::Available)
+                }],
+            ),
+            ("small".to_string(), vec![candidate("laptop", ModelState::Available)]),
+        ]);
+        let list = models(&["big", "medium", "small"]);
+        assert_eq!(pick_auto(None, 1, &list, &by_model), Some(("small", "laptop")));
+        // Everything busy: it waits.
+        by_model.insert(
+            "small".into(),
+            vec![Candidate {
+                active: 1,
+                ..candidate("laptop", ModelState::Loaded)
+            }],
+        );
+        assert_eq!(pick_auto(None, 1, &list, &by_model), None);
+        // Whichever frees first takes it, even the lowest.
+        by_model.insert("small".into(), vec![candidate("laptop", ModelState::Loaded)]);
+        assert_eq!(pick_auto(None, 1, &list, &by_model), Some(("small", "laptop")));
+    }
+
+    #[test]
+    fn auto_skips_disabled_models_and_clients_outside_the_pool() {
+        let by_model = HashMap::from([
+            // Free, but switched off: it isn't in the job's candidates.
+            ("disabled".to_string(), vec![candidate("a", ModelState::Loaded)]),
+            // Only on someone else's client.
+            (
+                "big".to_string(),
+                vec![Candidate {
+                    permitted: false,
+                    ..candidate("theirs", ModelState::Loaded)
+                }],
+            ),
+            ("small".to_string(), vec![candidate("mine", ModelState::Available)]),
+        ]);
+        assert_eq!(
+            pick_auto(None, 1, &models(&["big", "small"]), &by_model),
+            Some(("small", "mine"))
+        );
+        // A candidate nobody offers at all is skipped too.
+        assert_eq!(
+            pick_auto(None, 1, &models(&["gone", "small"]), &by_model),
+            Some(("small", "mine"))
+        );
     }
 }

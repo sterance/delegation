@@ -90,6 +90,9 @@ pub fn api_routes() -> ApiRoutes {
         .post("/auth/logout", auth_api::logout)
         .get("/me", auth_api::me)
         .post("/me/password", auth_api::change_password)
+        .get("/me/model-priority", models::priority::get_priority)
+        .put("/me/model-priority", models::priority::put_priority)
+        .delete("/me/model-priority", models::priority::delete_priority)
         .get("/password-reset/{token}", auth_api::reset_info)
         .post("/password-reset/{token}", auth_api::reset_password)
         // the admin

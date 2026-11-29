@@ -436,7 +436,9 @@ impl Settings {
         // to wait out at least one full reconnect cycle.
         if u64::from(job_queue_timeout) * 1_000 < backoff_max + liveness {
             p.errors.push(format!(
-                "JOB_QUEUE_TIMEOUT_SECS ({job_queue_timeout}) x 1000 must be at least RECONNECT_BACKOFF_MAX_MS                  ({backoff_max}) + LIVENESS_TIMEOUT_MS ({liveness}), or a job waiting for its client could fail                  before the client finishes one reconnect cycle"
+                "JOB_QUEUE_TIMEOUT_SECS ({job_queue_timeout}) x 1000 must be at least RECONNECT_BACKOFF_MAX_MS \
+                 ({backoff_max}) + LIVENESS_TIMEOUT_MS ({liveness}), or a job waiting for its client could fail \
+                 before the client finishes one reconnect cycle"
             ));
         }
         if min_spacing >= tick {
@@ -1222,7 +1224,16 @@ mod tests {
 
         // The defaults: 120 000 >= 30 000 + 4 000. A queue timeout shorter
         // than one reconnect cycle is refused, whichever side moves.
-        rejects(&[("JOB_QUEUE_TIMEOUT_SECS", "33")], "JOB_QUEUE_TIMEOUT_SECS");
+        let errors = parse(&[("JOB_QUEUE_TIMEOUT_SECS", "33")]).unwrap_err();
+        assert_eq!(
+            errors,
+            vec![
+                "JOB_QUEUE_TIMEOUT_SECS (33) x 1000 must be at least RECONNECT_BACKOFF_MAX_MS (30000) + \
+                  LIVENESS_TIMEOUT_MS (4000), or a job waiting for its client could fail before the client \
+                  finishes one reconnect cycle"
+                    .to_string()
+            ]
+        );
         assert!(parse(&[("JOB_QUEUE_TIMEOUT_SECS", "34")]).is_ok());
         rejects(&[("RECONNECT_BACKOFF_MAX_MS", "120000")], "JOB_QUEUE_TIMEOUT_SECS");
         assert!(parse(&[("RECONNECT_BACKOFF_MAX_MS", "116000")]).is_ok());

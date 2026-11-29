@@ -2,8 +2,8 @@
 
 Every chat reply is a **job**: a unit of work for a client, kept in the
 `jobs` table so a restart doesn't lose it. One scheduler places every job on
-a client, whether it was sent to one client or to "any of my clients", and a
-job whose client disconnects, goes quiet or is lost to a server restart goes
+a client, whether it was sent to one client, to "any client" with a model,
+or to Auto, and a job whose client disconnects, goes quiet or is lost to a server restart goes
 back to the queue and runs again.
 
 Chat replies are the first and so far the only job kind. The code is in
@@ -70,32 +70,108 @@ A job is aimed at a target, chosen when it's sent:
 - **`{ "kind": "client", "client_id", "model" }`**: directed. The job is a
   queue entry pinned to that client. It only ever runs there, and waits for
   it if it's busy or disconnected.
-- **`{ "kind": "pool", "model" }`**: pooled, "any of my clients". The job
-  runs on the next free client in its owner's pool that offers the model.
-  Model ids are catalog ids, so the same model has the same id on every
-  client, which is what makes this meaningful.
+- **`{ "kind": "pool", "model" }`**: pooled, "any client". The job runs on
+  the next free client in its owner's pool that offers the model. Model ids
+  are catalog ids, so the same model has the same id on every client, which
+  is what makes this meaningful.
+- **`{ "kind": "auto" }`**: Auto. The job runs on the most capable model in
+  its owner's **priority list** that a free client in their pool offers
+  (see "Auto" below). The browser sends no list: it's read from the
+  database at submit.
 
-Both go through the same queue and the same scheduler.
+All three go through the same queue and the same scheduler.
 
 **Who is in a user's pool** is decided in `src/access.rs`
 (`ClientAction::Pool`), like every other decision about clients:
 
-- A user's pool is the clients they own.
-- The admin's pool is also only the admin's own clients. The admin can
-  still send a job straight to anyone's client (`Use`), but a pooled job
-  must never land on a volunteer's machine just because the admin's own
-  clients are busy.
+- An ordinary user's pool is the clients they own.
+- The admin has access to everything, so the admin's pool is **every client
+  in the deployment**: the admin's pooled and Auto jobs may run on anyone's
+  client.
 - When lending arrives, a borrower will get `Pool` along with `Use`. The
   lines are there, commented out.
+
+**Access decides where, never whether.** Access only decides which clients
+a job may run on. It never lets a job jump the queue: the admin's jobs wait
+in the same first-in, first-out queue as everyone else's, never interrupt or
+pre-empt a running attempt, and take a client only when it has a free slot.
+Nothing in the scheduler looks at the role.
 
 Before anything is created, a send is checked (`check_target` in
 `src/chat.rs`): a directed target must name a connected client the user may
 use that offers the model (it may be busy); a pooled target needs at least
 one connected client in the user's pool offering the model (409 "None of
-your clients offer … right now" otherwise), so a job is never queued with
-nowhere to go; and the queue must hold fewer than `JOB_QUEUE_MAX` jobs
-(429 with `Retry-After`). The per-user and per-conversation reply limits
-count queued replies as they always did.
+your clients offer … right now" otherwise); an Auto target needs at least
+one **enabled** model in the user's list offered by a connected client in
+their pool (409 "None of the models in your Auto list are on your clients
+right now." otherwise). So a job is never queued with nowhere to go. Busy
+clients are fine: the job waits in the queue. And the queue must hold fewer
+than `JOB_QUEUE_MAX` jobs (429 with `Retry-After`). The per-user and
+per-conversation reply limits count queued replies as they always did.
+
+## Auto
+
+### The priority list
+
+Each user has an Auto priority list (`user_model_priority`,
+`src/models/priority.rs`): every catalog entry, plus `echo` while
+`INFERENCE_ECHO_MODEL` is on, most capable first, each switched on or off.
+It includes models none of the user's clients has right now, so the order
+survives a client going offline. A model the user has never ordered (a new
+catalog entry) is slotted in at its default position, switched on.
+
+Until the Hugging Face catalog replaces them, the defaults come from one
+function, `models::priority::default_priority`:
+
+1. parameter count, largest first (`ModelMeta.parameters`: "7B", "0.5B",
+   "135M", "8x7B");
+2. then quantization bits, most first, so Q8 before Q4
+   (`ModelMeta.quantization`: "Q8_0", "Q4_K_M", "IQ3_XS", "F16");
+3. then catalog order.
+
+Models without a parameter count come after those with one, and `echo` is
+always last. With today's catalog that's a 7B model first (from
+`MODEL_CATALOG_PATH`, if it's configured), then the 0.5B test model (whose
+catalog entry has no parameter count), then `echo`.
+
+`GET /api/me/model-priority` returns the list, in order, as
+`[{ model, model_name, enabled, offered, free }]`: `offered` when at least
+one connected client in the user's pool offers the model, `free` when one of
+those could take it right now. `PUT` takes `[{ model, enabled }]` in order
+and replaces the user's rows in one transaction (an unknown or repeated id
+is a 400; catalog models left out keep their default position). `DELETE`
+goes back to the defaults. Both answer with the list as `GET` does.
+
+### Submitting
+
+At submit (and at Retry), the enabled part of the list is snapshotted into
+the job's `candidates_json`. Editing the list later doesn't change jobs
+already queued. A Retry's default target is the job's original one, so an
+Auto reply retries as Auto, with a fresh snapshot.
+
+### Placement: capability first, the best available now
+
+On each pass, an Auto job walks its candidates in order and takes the
+**first model that has an eligible client free right now**, choosing the
+client with the same rules and `pick` order as a pool job for that model
+(`pick_auto` in `src/jobs/pick.rs`, over `pick`).
+
+- **Capability comes before warmth.** A free client with the 7B model cold
+  beats a free client with the 0.5B model loaded. Within one model, warm
+  still beats cold.
+- **The best available now, not "wait for the best".** If nothing in the
+  list is free, the job waits. It's placed as soon as any candidate frees
+  up, even a lower one.
+- Each attempt records the model it ran on (`job_attempts.model`, and the
+  reply's `model`). A re-queued Auto job is placed again from the top of its
+  list, so it can land on a different model than its first attempt.
+- The history is trimmed to the chosen client and model at assignment, as
+  for every job.
+
+While it waits, `queue.waiting_for` is `a_free_client` when any candidate is
+offered but busy, and `a_client` when none is offered. If it isn't placed in
+time it fails with "No client offering a model in your Auto list was free
+within {n} s."
 
 ## Placement
 
@@ -116,7 +192,7 @@ A client is **eligible** for a job when all of these hold:
 | Rule | Why |
 |---|---|
 | It's connected, and its inventory has the job's model `available`, `loading` or `loaded`. Echo counts only while `INFERENCE_ECHO_MODEL` is on. | It has to be able to answer now. |
-| For a pinned job, it's the pinned client. For a pooled job, it's in the owner's pool, **checked again at every placement**. | Access can change while a job waits: a client deleted, later a loan revoked. |
+| For a pinned job, it's the pinned client. For a pooled or Auto job, it's in the owner's pool, **checked again at every placement**. | Access can change while a job waits: a client deleted, later a loan revoked. |
 | Its active attempts are fewer than `INFERENCE_MAX_CONCURRENT`. | That's how many replies a client generates at once; the server sends every client the same value in `welcome`. One more would be refused. |
 | All of its active attempts use the job's model. | llama.cpp loads one model at a time. A request for another model mid-reply fails with `BusyWithAnotherModel`. |
 | The job's `not_before` has passed. | Backoff after a refusal. |
@@ -201,7 +277,7 @@ original target, so a pooled reply retries pooled.
 | `code` | Treated as |
 |---|---|
 | `busy`, `busy_with_another_model` | `refused` |
-| `model_unavailable` | `refused` for a pooled job (another client may have the model); `failed` for a pinned one |
+| `model_unavailable` | `refused` for a pooled or Auto job (another client may have the model); `failed` for a pinned one |
 | none (an older client), or `other` | `failed`, as before the queue existed |
 
 A server with the queue works with clients that don't send a code: their
@@ -268,11 +344,24 @@ client), `CHAT_IDLE_TIMEOUT_MS` (when a quiet attempt times out), and
 ## API
 
 - `POST /api/conversations/{id}/messages` and
-  `POST /api/messages/{id}/retry` take either kind of target.
-- `GET /api/chat/models` returns `{ pools, clients }`: one pool entry per
-  model offered by at least one connected client in the user's pool (with
-  how many clients offer it and how many have it loaded), and the per-client
-  entries.
+  `POST /api/messages/{id}/retry` take any of the three targets.
+- `GET /api/chat/models` returns the picker's three sections,
+  `{ auto, models, clients }`. Everything the user can send to is listed,
+  busy or not, because sending to something busy simply queues:
+  - `auto.priority`: the user's priority list, as
+    `GET /api/me/model-priority` returns it;
+  - `models`: each model offered in a usable state by at least one
+    connected client in the user's pool, with `clients`, `free_clients`,
+    `loaded_on` and `queued` (queued jobs naming it);
+  - `clients`: every client the user can Use (for the admin, every client,
+    with its `owner`), with `connected`, `busy` (no free slot) and
+    `queued_for`. A connected client lists its usable models; a
+    disconnected one is listed with `connected: false` and no models,
+    because inventories only exist while connected.
+- `GET`, `PUT` and `DELETE /api/me/model-priority`: the Auto priority list
+  (see "Auto").
+- Messages carry `target_kind` (`client`, `pool` or `auto`), so the
+  dashboard can show "Auto → {model}" for a reply that ran under Auto.
 - `GET /api/jobs?status=active|recent&limit=`: the user's jobs, each with
   its attempts (client label, model, times, outcome, error), how long it
   waited in the queue and how long its newest attempt ran. The admin can add
@@ -332,10 +421,12 @@ happens to an attempt already running on it is still the lending spec's open
 question.
 
 Placement is first in, first out across all users, with no priorities or
-preemption. That's fine while every pool is its owner's own clients: users
-never compete for a client (apart from the admin sending directly to
-someone's). Once clients can be lent, a borrower and an owner will compete
-for the same client, and the queue will need fairness between users.
+preemption, the admin included: access decides where a job may run, never
+whether it goes first. Ordinary users never compete for a client, since
+their pools are their own clients. The admin's pool is every client, so the
+admin's jobs do compete with owners for their clients, and simply wait their
+turn. Once clients can be lent, borrowers and owners will compete too, and
+the queue will need fairness between users.
 
 Also out of scope for now: hardware requirements beyond "offers the model",
 a per-client concurrency limit, installing a model on an idle client so it

@@ -6,7 +6,8 @@ import Paper from '@mui/material/Paper'
 import Stack from '@mui/material/Stack'
 import Tooltip from '@mui/material/Tooltip'
 import { useState, type KeyboardEvent } from 'react'
-import type { ModelOption } from '../../types/chat'
+import type { ModelChoices } from '../../types/chat'
+import type { PriorityControls } from './ModelMenu'
 import ModelPicker from './ModelPicker'
 
 /** The box grows with its text up to this many lines, then scrolls. */
@@ -21,10 +22,11 @@ interface Props {
   generating?: boolean
   canStop?: boolean
   onStop?: () => void
-  models: ModelOption[]
+  choices: ModelChoices
   modelId: string | null
   onSelectModel: (id: string) => void
   onOpenModels?: () => void
+  priority: PriorityControls
 }
 
 export default function Composer({
@@ -33,10 +35,11 @@ export default function Composer({
   generating = false,
   canStop = false,
   onStop,
-  models,
+  choices,
   modelId,
   onSelectModel,
   onOpenModels,
+  priority,
 }: Props) {
   const [text, setText] = useState('')
   const canSend = !disabled && !generating && text.trim().length > 0
@@ -73,7 +76,13 @@ export default function Composer({
         sx={{ p: 0 }}
       />
       <Stack direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between', mt: 1, ml: -1, minWidth: 0 }}>
-        <ModelPicker models={models} selectedId={modelId} onSelect={onSelectModel} onOpen={onOpenModels} />
+        <ModelPicker
+          choices={choices}
+          selectedId={modelId}
+          onSelect={onSelectModel}
+          onOpen={onOpenModels}
+          priority={priority}
+        />
         {generating ? (
           <Tooltip title="Stop generating">
             {/* span: Tooltip needs an element that fires events even when the button is disabled. */}

@@ -2,20 +2,22 @@ import KeyboardArrowDownIcon from '@mui/icons-material/KeyboardArrowDown'
 import Box from '@mui/material/Box'
 import Button from '@mui/material/Button'
 import { useState } from 'react'
-import type { ModelOption } from '../../types/chat'
-import ModelMenu from './ModelMenu'
+import { optionText, type ModelChoices } from '../../types/chat'
+import ModelMenu, { type PriorityControls } from './ModelMenu'
 
 interface Props {
-  models: ModelOption[]
+  choices: ModelChoices
   selectedId: string | null
   onSelect: (id: string) => void
   /** Called each time the menu opens, to refresh the list. */
   onOpen?: () => void
+  /** Editing the Auto priority list. */
+  priority: PriorityControls
 }
 
-export default function ModelPicker({ models, selectedId, onSelect, onOpen }: Props) {
+export default function ModelPicker({ choices, selectedId, onSelect, onOpen, priority }: Props) {
   const [anchor, setAnchor] = useState<HTMLElement | null>(null)
-  const selected = models.find((m) => m.id === selectedId)
+  const selected = choices.options.find((m) => m.id === selectedId)
 
   return (
     <>
@@ -27,20 +29,21 @@ export default function ModelPicker({ models, selectedId, onSelect, onOpen }: Pr
           setAnchor(e.currentTarget)
           onOpen?.()
         }}
-        aria-haspopup="menu"
+        aria-haspopup="dialog"
         aria-expanded={anchor ? 'true' : undefined}
         sx={{ textTransform: 'none', color: 'text.secondary', minWidth: 0 }}
       >
         <Box component="span" sx={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {selected ? `${selected.label} · ${selected.detail}` : 'Model'}
+          {selected ? optionText(selected) : 'Model'}
         </Box>
       </Button>
       <ModelMenu
         anchor={anchor}
         onClose={() => setAnchor(null)}
-        models={models}
+        choices={choices}
         selectedId={selectedId}
         onPick={(m) => onSelect(m.id)}
+        priority={priority}
         upward
       />
     </>

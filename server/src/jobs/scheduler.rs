@@ -1,7 +1,7 @@
 //! The scheduler: the queue of jobs waiting for a client, and the one task
 //! that places them.
 //!
-//! Every assignment, directed and pooled alike, is made by [`Scheduler::run`],
+//! Every assignment, directed, pooled and Auto alike, is made by [`Scheduler::run`],
 //! so two jobs can never take the same last slot. It doesn't poll. It runs
 //! a pass when it's woken: a job was submitted or re-queued, an attempt
 //! ended, a client connected, disconnected or sent a new inventory
@@ -15,7 +15,7 @@
 //! `ReplyRunner::assign`. Locks are always taken executor first, then
 //! scheduler: nothing here calls the executor while holding the state lock.
 
-use super::pick::{pick, Candidate};
+use super::pick::{pick_auto, Candidate};
 use super::{JobKind, JobSettings, QueueInfo, Target, WaitingFor};
 use crate::access::{self, PlacementClient};
 use crate::db::Db;
@@ -36,6 +36,9 @@ pub struct Enqueue {
     pub subject: String,
     pub owner_user_id: String,
     pub target: Target,
+    /// For an Auto job: its snapshot of the owner's enabled priority list,
+    /// best first. Empty for the other targets.
+    pub candidates: Vec<String>,
     /// The client that just lost it, to try another one first.
     pub avoid_client: Option<String>,
     /// Don't place it before this (backoff after a refusal).
@@ -52,6 +55,8 @@ pub struct Placement {
     /// executor ignores a placement whose ticket isn't the job's current one.
     pub ticket: u64,
     pub target: Target,
+    /// The model to run: the target's, or the one an Auto job was placed on.
+    pub model: String,
     pub client_id: String,
     pub client_label: String,
 }
@@ -62,6 +67,7 @@ struct Entry {
     subject: String,
     owner_user_id: String,
     target: Target,
+    candidates: Vec<String>,
     avoid_client: Option<String>,
     not_before: Option<Instant>,
     /// A queued job that isn't placed by then fails.
@@ -75,6 +81,7 @@ struct Entry {
 struct Placed {
     entry: Entry,
     client_id: String,
+    model: String,
 }
 
 #[derive(Default)]
@@ -142,6 +149,7 @@ impl Scheduler {
                 subject: job.subject,
                 owner_user_id: job.owner_user_id,
                 target: job.target,
+                candidates: job.candidates,
                 avoid_client: job.avoid_client,
                 not_before: job.not_before,
                 deadline: Instant::now() + self.settings.queue_timeout,
@@ -208,6 +216,36 @@ impl Scheduler {
         let mut jobs = HashMap::new();
         for placed in state.placed.values() {
             *jobs.entry(placed.client_id.clone()).or_insert(0) += 1;
+        }
+        jobs
+    }
+
+    /// What each client is running right now, for the picker's "free" and
+    /// "busy".
+    pub fn load(&self) -> Load {
+        let state = self.lock();
+        let mut running: HashMap<String, Vec<String>> = HashMap::new();
+        for placed in state.placed.values() {
+            running
+                .entry(placed.client_id.clone())
+                .or_default()
+                .push(placed.model.clone());
+        }
+        Load {
+            running,
+            max_concurrent: self.max_concurrent,
+        }
+    }
+
+    /// Queued jobs that name each model (pool and pinned ones; an Auto
+    /// job names none until it's placed), by model id.
+    pub fn queued_for_model(&self) -> HashMap<String, usize> {
+        let state = self.lock();
+        let mut jobs = HashMap::new();
+        for entry in state.queued.values() {
+            if let Some(model) = entry.target.model() {
+                *jobs.entry(model.to_string()).or_insert(0) += 1;
+            }
         }
         jobs
     }
@@ -317,7 +355,7 @@ impl Scheduler {
         for placed in state.placed.values() {
             load.entry(placed.client_id.clone())
                 .or_default()
-                .push(placed.entry.target.model().to_string());
+                .push(placed.model.clone());
         }
 
         let mut order: Vec<(u64, String)> = state.queued.values().map(|e| (e.ticket, e.job_id.clone())).collect();
@@ -336,13 +374,18 @@ impl Scheduler {
             let Some(clients) = by_owner.get(&entry.owner_user_id) else {
                 continue;
             };
-            let model = entry.target.model().to_string();
             let permitted: Vec<&PlacementClient> = match &entry.target {
                 Target::Client { client_id, .. } => clients
                     .iter()
                     .filter(|c| c.client_id == *client_id && c.can_use)
                     .collect(),
-                Target::Pool { .. } => clients.iter().filter(|c| c.can_pool).collect(),
+                Target::Pool { .. } | Target::Auto => clients.iter().filter(|c| c.can_pool).collect(),
+            };
+            // The models it may run, best first: the target's one, or an
+            // Auto job's candidates.
+            let models: Vec<String> = match entry.target.model() {
+                Some(model) => vec![model.to_string()],
+                None => entry.candidates.clone(),
             };
             let pinned_label = entry
                 .target
@@ -358,52 +401,71 @@ impl Scheduler {
                 continue;
             }
 
-            let candidates: Vec<Candidate> = permitted
+            let by_model: HashMap<String, Vec<Candidate>> = models
                 .iter()
-                .map(|client| {
-                    let running = load.get(&client.client_id);
-                    Candidate {
-                        client_id: client.client_id.clone(),
-                        permitted: true,
-                        model_state: self.model_state(&client.client_id, &model),
-                        active: running.map_or(0, Vec::len),
-                        busy_with_another_model: running.is_some_and(|models| models.iter().any(|m| *m != model)),
-                        last_finished: state.last_finished.get(&client.client_id).map(|at| at.into_std()),
-                    }
+                .map(|model| {
+                    let candidates = permitted
+                        .iter()
+                        .map(|client| {
+                            let running = load.get(&client.client_id);
+                            Candidate {
+                                client_id: client.client_id.clone(),
+                                permitted: true,
+                                model_state: self.model_state(&client.client_id, model),
+                                active: running.map_or(0, Vec::len),
+                                busy_with_another_model: running
+                                    .is_some_and(|models| models.iter().any(|m| m != model)),
+                                last_finished: state.last_finished.get(&client.client_id).map(|at| at.into_std()),
+                            }
+                        })
+                        .collect();
+                    (model.clone(), candidates)
                 })
                 .collect();
             let backing_off = entry.not_before.is_some_and(|at| at > now);
             let picked = if backing_off {
                 None
             } else {
-                pick(entry.avoid_client.as_deref(), self.max_concurrent, &candidates).map(str::to_string)
+                pick_auto(entry.avoid_client.as_deref(), self.max_concurrent, &models, &by_model)
+                    .map(|(model, client)| (model.to_string(), client.to_string()))
             };
 
-            if let Some(client_id) = picked {
+            if let Some((model, client_id)) = picked {
                 let entry = state.queued.remove(&job_id).expect("just read");
                 let client_label = permitted
                     .iter()
                     .find(|c| c.client_id == client_id)
                     .map(|c| c.label.clone())
                     .unwrap_or_default();
-                load.entry(client_id.clone()).or_default().push(model);
+                load.entry(client_id.clone()).or_default().push(model.clone());
                 placements.push(Placement {
                     job_id: entry.job_id.clone(),
                     kind: entry.kind,
                     subject: entry.subject.clone(),
                     ticket: entry.ticket,
                     target: entry.target.clone(),
+                    model: model.clone(),
                     client_id: client_id.clone(),
                     client_label,
                 });
-                state.placed.insert(job_id, Placed { entry, client_id });
+                state.placed.insert(
+                    job_id,
+                    Placed {
+                        entry,
+                        client_id,
+                        model,
+                    },
+                );
                 continue;
             }
             if now >= entry.deadline {
                 let entry = state.queued.remove(&job_id).expect("just read");
-                let error = match pinned_label {
-                    Some(label) => format!("{label} wasn't free (or connected) within {secs} s."),
-                    None => format!("No client offering {model} was free within {secs} s."),
+                let error = match (pinned_label, entry.target.model()) {
+                    (Some(label), _) => format!("{label} wasn't free (or connected) within {secs} s."),
+                    (None, Some(model)) => format!("No client offering {model} was free within {secs} s."),
+                    (None, None) => {
+                        format!("No client offering a model in your Auto list was free within {secs} s.")
+                    }
                 };
                 failures.push(Failure {
                     subject: entry.subject,
@@ -421,7 +483,7 @@ impl Scheduler {
                 .iter()
                 .filter(|other| other.iter().any(|id| mine.contains(id)))
                 .count();
-            let offered = candidates.iter().any(|c| c.model_state.is_some());
+            let offered = by_model.values().flatten().any(|c| c.model_state.is_some());
             let info = QueueInfo {
                 position: ahead + 1,
                 waiting_for: if offered {
@@ -450,6 +512,32 @@ impl Scheduler {
             return None;
         }
         Some(local.state)
+    }
+}
+
+/// What clients are running, as of one moment.
+pub struct Load {
+    /// The model of each attempt each client is working on, by client id.
+    running: HashMap<String, Vec<String>>,
+    max_concurrent: usize,
+}
+
+impl Load {
+    /// Attempts `client_id` is working on.
+    pub fn active(&self, client_id: &str) -> usize {
+        self.running.get(client_id).map_or(0, Vec::len)
+    }
+
+    /// No slot is free on it.
+    pub fn busy(&self, client_id: &str) -> bool {
+        self.active(client_id) >= self.max_concurrent
+    }
+
+    /// It could take a job for `model` right now (if it offers the model):
+    /// a slot is free, and it isn't mid-reply with another model.
+    pub fn free_for(&self, client_id: &str, model: &str) -> bool {
+        let running = self.running.get(client_id);
+        !self.busy(client_id) && !running.is_some_and(|models| models.iter().any(|m| m != model))
     }
 }
 

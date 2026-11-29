@@ -20,6 +20,8 @@ pub struct NewJob<'a> {
     pub owner_user_id: &'a str,
     pub message_id: &'a str,
     pub target: &'a Target,
+    /// For an Auto target: the owner's enabled priority list, best first.
+    pub candidates: &'a [String],
     /// Attempts already made at the reply (0 for a new one).
     pub attempts: u32,
     pub max_attempts: u32,
@@ -27,13 +29,26 @@ pub struct NewJob<'a> {
     pub deadline_at: &'a str,
 }
 
+/// `jobs.candidates_json`: set for an Auto target, NULL otherwise.
+fn candidates_json(target: &Target, candidates: &[String]) -> Result<Option<String>> {
+    Ok(match target {
+        Target::Auto => Some(serde_json::to_string(candidates)?),
+        Target::Client { .. } | Target::Pool { .. } => None,
+    })
+}
+
+fn parse_candidates(json: Option<String>) -> Vec<String> {
+    json.and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
 /// Inserts the job. Called inside the transaction that creates (or
 /// re-queues) its reply, so a reply never exists without its job.
 pub fn insert_job(conn: &Connection, job: &NewJob<'_>) -> Result<()> {
     conn.execute(
         "INSERT INTO jobs (id, kind, owner_user_id, message_id, status, target_kind, pinned_client_id, model,
-           attempts, max_attempts, created_at, queued_at, deadline_at)
-         VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
+           candidates_json, attempts, max_attempts, created_at, queued_at, deadline_at)
+         VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)",
         (
             job.id,
             JobKind::ChatReply.as_str(),
@@ -42,6 +57,7 @@ pub fn insert_job(conn: &Connection, job: &NewJob<'_>) -> Result<()> {
             job.target.kind().as_str(),
             job.target.pinned_client(),
             job.target.model(),
+            candidates_json(job.target, job.candidates)?,
             job.attempts,
             job.max_attempts,
             job.now,
@@ -58,20 +74,22 @@ pub fn requeue_for_retry(
     conn: &Connection,
     job_id: &str,
     target: &Target,
+    candidates: &[String],
     budget: u32,
     now: &str,
     deadline_at: &str,
 ) -> Result<(u32, u32)> {
     conn.execute(
         "UPDATE jobs SET status = 'queued', target_kind = ?2, pinned_client_id = ?3, model = ?4,
-           max_attempts = attempts + ?5, attempt_id = NULL, client_id = NULL, error = NULL,
-           queued_at = ?6, deadline_at = ?7, not_before = NULL, finished_at = NULL
+           candidates_json = ?5, max_attempts = attempts + ?6, attempt_id = NULL, client_id = NULL, error = NULL,
+           queued_at = ?7, deadline_at = ?8, not_before = NULL, finished_at = NULL
          WHERE id = ?1",
         (
             job_id,
             target.kind().as_str(),
             target.pinned_client(),
             target.model(),
+            candidates_json(target, candidates)?,
             budget,
             now,
             deadline_at,
@@ -102,7 +120,7 @@ pub enum OriginalTarget {
 }
 
 pub fn original_target(conn: &Connection, message_id: &str) -> Result<OriginalTarget> {
-    let row: Option<(String, Option<String>, String)> = conn
+    let row: Option<(TargetKind, Option<String>, Option<String>)> = conn
         .query_row(
             "SELECT target_kind, pinned_client_id, model FROM jobs WHERE message_id = ?1",
             [message_id],
@@ -111,22 +129,24 @@ pub fn original_target(conn: &Connection, message_id: &str) -> Result<OriginalTa
         .optional()?;
     Ok(match row {
         None => OriginalTarget::NoJob,
-        Some((kind, pinned, model)) => match target_from(&kind, pinned, model) {
+        Some((kind, pinned, model)) => match target_from(kind, pinned, model) {
             Some(target) => OriginalTarget::Target(target),
             None => OriginalTarget::ClientDeleted,
         },
     })
 }
 
-fn target_from(kind: &str, pinned_client_id: Option<String>, model: String) -> Option<Target> {
-    if kind == TargetKind::Pool.as_str() {
-        Some(Target::Pool { model })
-    } else {
-        Some(Target::Client {
+/// None for a client target whose client has been deleted (or a row the
+/// CHECKs should have refused).
+fn target_from(kind: TargetKind, pinned_client_id: Option<String>, model: Option<String>) -> Option<Target> {
+    Some(match kind {
+        TargetKind::Auto => Target::Auto,
+        TargetKind::Pool => Target::Pool { model: model? },
+        TargetKind::Client => Target::Client {
             client_id: pinned_client_id?,
-            model,
-        })
-    }
+            model: model?,
+        },
+    })
 }
 
 // ---------------- restart recovery ----------------
@@ -139,6 +159,9 @@ pub struct QueuedReply {
     pub conversation_id: String,
     pub owner_user_id: String,
     pub target: Target,
+    /// For an Auto target: its snapshot of the owner's enabled priority
+    /// list, best first. Empty otherwise.
+    pub candidates: Vec<String>,
     pub attempts: u32,
     pub max_attempts: u32,
 }
@@ -267,39 +290,30 @@ pub fn recover(conn: &mut Connection, queue_timeout: Duration) -> Result<Recover
     recovery.queued = {
         let mut stmt = tx.prepare(
             "SELECT j.id, j.message_id, m.conversation_id, j.owner_user_id, j.target_kind, j.pinned_client_id,
-               j.model, j.attempts, j.max_attempts
+               j.model, j.attempts, j.max_attempts, j.candidates_json
              FROM jobs j JOIN messages m ON m.id = j.message_id
              WHERE j.status = 'queued' AND j.kind = 'chat_reply'
              ORDER BY j.queued_at, j.rowid",
         )?;
         let rows = stmt
             .query_map([], |r| {
-                let kind: String = r.get(4)?;
                 Ok((
-                    target_from(&kind, r.get(5)?, r.get(6)?),
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(7)?,
-                    r.get(8)?,
+                    target_from(r.get(4)?, r.get(5)?, r.get(6)?),
+                    QueuedReply {
+                        target: Target::Auto,
+                        job_id: r.get(0)?,
+                        message_id: r.get(1)?,
+                        conversation_id: r.get(2)?,
+                        owner_user_id: r.get(3)?,
+                        candidates: parse_candidates(r.get(9)?),
+                        attempts: r.get(7)?,
+                        max_attempts: r.get(8)?,
+                    },
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter()
-            .filter_map(
-                |(target, job_id, message_id, conversation_id, owner_user_id, attempts, max_attempts)| {
-                    Some(QueuedReply {
-                        target: target?,
-                        job_id,
-                        message_id,
-                        conversation_id,
-                        owner_user_id,
-                        attempts,
-                        max_attempts,
-                    })
-                },
-            )
+            .filter_map(|(target, job)| Some(QueuedReply { target: target?, ..job }))
             .collect()
     };
     tx.commit()?;
@@ -336,7 +350,7 @@ pub struct AttemptView {
 
 #[derive(Debug, Serialize)]
 pub struct TargetView {
-    pub kind: String,
+    pub kind: TargetKind,
     pub client_id: Option<String>,
     /// The pinned client's current name; null for a pool, or once deleted.
     pub client_label: Option<String>,
@@ -357,7 +371,9 @@ pub struct JobView {
     pub status: JobStatus,
     pub owner: JobOwner,
     pub target: TargetView,
-    pub model: String,
+    /// The model it names; null for an Auto job, whose attempts each say
+    /// which model they ran on.
+    pub model: Option<String>,
     /// Attempts that reached a client, refusals not counted.
     pub attempts: i64,
     pub max_attempts: i64,
@@ -542,8 +558,18 @@ mod tests {
         }
     }
 
+    /// What an Auto job in these tests snapshots.
+    fn auto_candidates() -> Vec<String> {
+        vec!["big".into(), "echo".into()]
+    }
+
     /// A conversation with one queued reply and its job; returns the reply id.
     fn turn(c: &mut Connection, owner: &str, conversation: &str, target: &Target, max_attempts: u32) -> String {
+        let candidates = if *target == Target::Auto {
+            auto_candidates()
+        } else {
+            vec![]
+        };
         match create_turn(
             c,
             NewTurn {
@@ -553,6 +579,7 @@ mod tests {
                 parent_id: None,
                 max_active_per_user: 10,
                 target,
+                candidates: &candidates,
                 max_attempts,
                 queue_timeout: Duration::from_secs(120),
             },
@@ -598,6 +625,8 @@ mod tests {
             start_attempt(c, &running, 1);
             let spent = turn(c, &owner, "spent", &pinned(), 3);
             start_attempt(c, &spent, 3);
+            let auto = turn(c, &owner, "auto", &Target::Auto, 3);
+            start_attempt(c, &auto, 1);
 
             let recovery = recover(c, Duration::from_secs(60))?;
             assert_eq!(
@@ -607,14 +636,22 @@ mod tests {
                     recovery.orphaned_without_job,
                     recovery.settled
                 ),
-                (1, 1, 0, 0)
+                (2, 1, 0, 0)
             );
-            // Both queued jobs are loaded, the one that was waiting first.
+            // The queued jobs are loaded, the one that was waiting first.
             let loaded: Vec<&str> = recovery.queued.iter().map(|j| j.message_id.as_str()).collect();
-            assert_eq!(loaded, vec![waiting.as_str(), running.as_str()]);
+            assert_eq!(loaded, vec![waiting.as_str(), running.as_str(), auto.as_str()]);
             assert_eq!(recovery.queued[0].target, Target::Pool { model: "echo".into() });
             assert_eq!(recovery.queued[1].target, pinned());
             assert_eq!((recovery.queued[1].attempts, recovery.queued[1].max_attempts), (1, 3));
+            assert!(recovery.queued[1].candidates.is_empty());
+            // An Auto job keeps its snapshot of the priority list.
+            assert_eq!(recovery.queued[2].target, Target::Auto);
+            assert_eq!(recovery.queued[2].candidates, auto_candidates());
+            assert!(matches!(
+                original_target(c, &auto)?,
+                OriginalTarget::Target(Target::Auto)
+            ));
 
             // Re-queued: the text is cleared and the attempt is recorded.
             assert_eq!(
@@ -643,7 +680,7 @@ mod tests {
 
             // Running it again changes nothing more.
             let again = recover(c, Duration::from_secs(60))?;
-            assert_eq!((again.requeued, again.orphaned, again.queued.len()), (0, 0, 2));
+            assert_eq!((again.requeued, again.orphaned, again.queued.len()), (0, 0, 3));
             Ok(())
         })
         .unwrap();

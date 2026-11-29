@@ -15,7 +15,7 @@
 
 use crate::db::{now_ts, ts};
 use crate::jobs::store::{self as job_store, QueuedReply};
-use crate::jobs::Target;
+use crate::jobs::{Target, TargetKind};
 use anyhow::Result;
 use protocol::{ChatRole, ChatTurn};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
@@ -169,10 +169,16 @@ pub struct Message {
     pub completed_at: Option<String>,
     /// Token counts, timings and so on, later.
     pub meta: Option<serde_json::Value>,
+    /// What the reply's job was aimed at (`client`, `pool` or `auto`), so
+    /// the dashboard can say "Auto → {model}". Null for user messages and
+    /// replies from before the job queue.
+    pub target_kind: Option<TargetKind>,
 }
 
-const MESSAGE_COLUMNS: &str = "id, conversation_id, parent_id, role, content, status, error, attempts, client_id,
-    client_label, model, created_at, completed_at, meta_json";
+/// Selected `FROM messages m`.
+const MESSAGE_COLUMNS: &str = "m.id, m.conversation_id, m.parent_id, m.role, m.content, m.status, m.error,
+    m.attempts, m.client_id, m.client_label, m.model, m.created_at, m.completed_at, m.meta_json,
+    (SELECT j.target_kind FROM jobs j WHERE j.message_id = m.id)";
 
 impl Message {
     fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
@@ -192,6 +198,7 @@ impl Message {
             created_at: r.get(11)?,
             completed_at: r.get(12)?,
             meta: meta.and_then(|json| serde_json::from_str(&json).ok()),
+            target_kind: r.get(14)?,
         })
     }
 }
@@ -275,7 +282,7 @@ pub fn get_conversation(conn: &Connection, owner: &str, id: &str) -> Result<Opti
         .optional()?;
     let Some(summary) = summary else { return Ok(None) };
     let mut stmt = conn.prepare(&format!(
-        "SELECT {MESSAGE_COLUMNS} FROM messages WHERE conversation_id = ?1 ORDER BY created_at, rowid"
+        "SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.conversation_id = ?1 ORDER BY m.created_at, m.rowid"
     ))?;
     let messages = stmt
         .query_map([id], Message::from_row)?
@@ -288,13 +295,8 @@ pub fn get_message(conn: &Connection, owner: &str, message_id: &str) -> Result<O
     Ok(conn
         .query_row(
             &format!(
-                "SELECT {} FROM messages m JOIN conversations c ON c.id = m.conversation_id
-                 WHERE m.id = ?1 AND c.owner_user_id = ?2",
-                MESSAGE_COLUMNS
-                    .split(',')
-                    .map(|c| format!("m.{}", c.trim()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "SELECT {MESSAGE_COLUMNS} FROM messages m JOIN conversations c ON c.id = m.conversation_id
+                 WHERE m.id = ?1 AND c.owner_user_id = ?2"
             ),
             (message_id, owner),
             Message::from_row,
@@ -413,6 +415,8 @@ pub struct NewTurn<'a> {
     pub max_active_per_user: usize,
     /// Who should answer: the reply's job is created with it.
     pub target: &'a Target,
+    /// For an Auto target: the owner's enabled priority list, best first.
+    pub candidates: &'a [String],
     /// `JOB_MAX_ATTEMPTS`.
     pub max_attempts: u32,
     /// `JOB_QUEUE_TIMEOUT_SECS`.
@@ -518,6 +522,7 @@ pub fn create_turn(conn: &mut Connection, turn: NewTurn<'_>) -> Result<TurnOutco
         created_at: now.clone(),
         completed_at: None,
         meta: None,
+        target_kind: (role == MessageRole::Assistant).then(|| turn.target.kind()),
     };
     let user_message = turn.content.map(|content| {
         let mut m = message(
@@ -557,6 +562,7 @@ pub fn create_turn(conn: &mut Connection, turn: NewTurn<'_>) -> Result<TurnOutco
         conversation_id: turn.conversation_id.to_string(),
         owner_user_id: turn.owner.to_string(),
         target: turn.target.clone(),
+        candidates: turn.candidates.to_vec(),
         attempts: 0,
         max_attempts: turn.max_attempts,
     };
@@ -567,6 +573,7 @@ pub fn create_turn(conn: &mut Connection, turn: NewTurn<'_>) -> Result<TurnOutco
             owner_user_id: turn.owner,
             message_id: &reply.id,
             target: turn.target,
+            candidates: turn.candidates,
             attempts: 0,
             max_attempts: turn.max_attempts,
             now: &now,
@@ -682,6 +689,7 @@ mod tests {
             parent_id: parent,
             max_active_per_user: 10,
             target: &POOL,
+            candidates: &[],
             max_attempts: 3,
             queue_timeout: Duration::from_secs(120),
         }

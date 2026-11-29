@@ -55,8 +55,9 @@ recover (see below).
 
 ## The job tables
 
-Migration 3 added the job queue's two tables. [`JOBS.md`](JOBS.md) describes
-how they're used.
+Migration 3 added the job queue's two tables, and migration 4 rebuilt `jobs`
+for Auto targets and added `user_model_priority`. [`JOBS.md`](JOBS.md)
+describes how they're used.
 
 **`jobs`**: one row per job. Chat replies are the only kind so far.
 
@@ -67,9 +68,10 @@ how they're used.
 | `owner_user_id` | Whose job it is. Deleting the user deletes their jobs. |
 | `message_id` | The chat reply this job produces: unique, and required for `chat_reply` jobs. Deleting the message (with its conversation) deletes the job. |
 | `status` | `queued`, `assigned`, `running`, `completed`, `failed`, `cancelled` or `orphaned`. This is the truth; `messages.status` is written with the same value in the same transaction. |
-| `target_kind` | `client` (pinned to one client) or `pool` (any client in the owner's pool). |
+| `target_kind` | `client` (pinned to one client), `pool` (any client in the owner's pool that offers `model`) or `auto` (the best model in the owner's priority list that a client in their pool can run). |
 | `pinned_client_id` | The client a `client` job is pinned to. Set to NULL when that client is deleted, which a CHECK only allows once the job has finished, so the server fails such jobs before deleting the client. |
-| `model` | The model the job needs. |
+| `model` | The model the job needs. NULL for an `auto` job, and only for one: each attempt records the model it ran on. |
+| `candidates_json` | For an `auto` job, and only for one: the owner's enabled priority list at submit (or Retry), most capable first, as a JSON array of model ids. A snapshot, so editing the list doesn't change jobs already queued. |
 | `requirements_json` | Reserved for later requirements (minimum VRAM, say). NULL for now. |
 | `attempts`, `max_attempts` | Attempts that reached a client (refusals not counted), and how many it may have. A manual Retry raises `max_attempts`. |
 | `attempt_id`, `client_id` | The current attempt and the client that has it. NULL while queued. |
@@ -97,10 +99,38 @@ Replies from before migration 3 have no job. Retrying one creates a job for
 it. Deleting a conversation or a user cascades to their jobs and attempts,
 so `CHAT_RETENTION_DAYS` needs nothing extra.
 
-The migration only adds tables, so `min_compatible_version` stays 1: a
-rollback to the build before the job queue starts against this schema. That
+Migration 3 only adds tables, so it left `min_compatible_version` at 1: a
+rollback to the build before the job queue starts against that schema. That
 build ignores the job tables, and the next start of a newer build tidies up
 after it (see "Restart recovery" in [`JOBS.md`](JOBS.md)).
+
+**`user_model_priority`** (migration 4): each user's Auto priority list. No
+rows means the defaults (`models::priority::default_priority`).
+
+| Column | Meaning |
+|---|---|
+| `user_id`, `model` | The primary key. Deleting the user deletes their list. `model` is a catalog id, or `echo`. |
+| `position` | 0 is first choice. |
+| `enabled` | 0: Auto never uses it. |
+
+A catalog model with no row (one the user has never ordered, such as a new
+catalog entry) is slotted in at its default position, enabled. Rows for
+models that have left the catalog are ignored.
+
+### Migration 4 is breaking
+
+Migration 4 rebuilds `jobs` (with `rebuilds_tables: true`) so `target_kind`
+accepts `'auto'`, `model` may be NULL and `candidates_json` exists, with
+CHECKs that an `auto` job, and only an `auto` job, has no model and has
+candidates. It copies every row and recreates the four indexes.
+
+It sets `min_compatible` to 4. The version-3 build reads `jobs.model` as
+always present: startup recovery (`store::recover`) reads it into a
+`String` for every queued job, and so do Retry's default target and the jobs
+API. On a database with a queued `auto` job, that build would fail to start;
+with a finished one, its jobs API would fail. So a rollback across this
+migration refuses to start, and the way back is the backup written just
+before it (see "Restoring a backup").
 
 ## Changing the schema
 
