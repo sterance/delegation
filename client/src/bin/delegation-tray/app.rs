@@ -61,9 +61,10 @@ pub fn run() {
     let proxy = event_loop.create_proxy();
 
     // EventLoopProxy is Send but not Sync, and both handlers must be Sync.
+    let menu_proxy = Mutex::new(proxy.clone());
     let _ = MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-    if let Ok(proxy) = menu_proxy.lock() {
-        let _ = proxy.send_event(UserEvent::Menu(event));
+        if let Ok(proxy) = menu_proxy.lock() {
+            let _ = proxy.send_event(UserEvent::Menu(event));
         }
     })));
 
