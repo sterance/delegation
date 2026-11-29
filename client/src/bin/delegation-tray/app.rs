@@ -15,7 +15,7 @@ use log::{error, info, warn};
 use protocol::ClientSettings;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tray_icon::menu::MenuEvent;
@@ -61,12 +61,11 @@ pub fn run() {
     let proxy = event_loop.create_proxy();
 
     // EventLoopProxy is Send but not Sync, and both handlers must be Sync.
-    let menu_proxy = Mutex::new(proxy.clone());
-    MenuEvent::set_event_handler(Some(move |event| {
-        if let Ok(proxy) = menu_proxy.lock() {
-            let _ = proxy.send_event(UserEvent::Menu(event));
+    let _ = MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+    if let Ok(proxy) = menu_proxy.lock() {
+        let _ = proxy.send_event(UserEvent::Menu(event));
         }
-    }));
+    })));
 
     let (cmd_tx, cmd_rx) = mpsc::channel(8);
     let status_proxy = Mutex::new(proxy.clone());
