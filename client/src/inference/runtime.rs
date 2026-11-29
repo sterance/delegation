@@ -959,6 +959,7 @@ pub(crate) mod tests {
     #[test]
     fn bad_pins_are_caught() {
         let good: serde_json::Value = serde_json::from_str(EMBEDDED_PINS).unwrap();
+        let invalid_release = format!("isn't a file of the {} release", good["version"].as_str().unwrap());
         let check = |edit: &dyn Fn(&mut serde_json::Value), expect: &str| {
             let mut v = good.clone();
             edit(&mut v);
@@ -972,21 +973,21 @@ pub(crate) mod tests {
                 v["variants"][1]["archives"][0]["url"] =
                     "https://evil.example.com/llama-b12110-bin-ubuntu-x64.tar.gz".into()
             },
-            "isn't a file of the b12110 release",
+            &invalid_release,
         );
         check(
             &|v| {
                 v["variants"][1]["archives"][0]["url"] =
                     "http://github.com/ggml-org/llama.cpp/releases/download/b12110/x.tar.gz".into()
             },
-            "isn't a file of the b12110 release",
+            &invalid_release,
         );
         check(
             &|v| {
                 v["variants"][1]["archives"][0]["url"] =
                     "https://github.com/ggml-org/llama.cpp/releases/download/b9999/x.tar.gz".into()
             },
-            "isn't a file of the b12110 release",
+            &invalid_release,
         );
         check(&|v| v["variants"][0]["archives"][0]["sha256"] = "ABC".into(), "sha256");
         check(

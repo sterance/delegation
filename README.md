@@ -161,9 +161,9 @@ cargo run --release -p delegation-client -- --server https://your.server --pairi
 Later runs only need `--server`. Running models natively needs
 glibc 2.34 or newer, `libssl3` and `libgomp1`. For GPUs:
 - **NVIDIA:** only the NVIDIA driver. The CUDA runtime and cuBLAS come
-  with the pinned build. Drivers for CUDA 13.4 get the CUDA 13 build
-  (Turing, compute capability 7.5, and newer); drivers for CUDA 12.8 the
-  CUDA 12 build.
+  with the pinned build. Drivers for CUDA 13.5 get the CUDA 13 build
+  (Turing, compute capability 7.5, and newer); drivers for CUDA 12.8 get
+  the CUDA 12 build.
 - **AMD and Intel:** the Vulkan loader and a driver, e.g.
   `sudo apt install libvulkan1 mesa-vulkan-drivers`.
 

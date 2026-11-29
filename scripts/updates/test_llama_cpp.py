@@ -123,11 +123,14 @@ class LlamaTest(RepoTest):
 
     def test_a_renamed_gpu_file_stays_on_the_old_release_and_is_reported(self):
         old, new = self.pins()["version"], self.new_tag()
-        rel = self.release_for(new, rename={"cuda-13.4": "cuda-13.5"})
+        cuda13 = next(v for v in self.pins()["variants"] if v["variant"] == "cuda-13")
+        major, minor = cuda13["requires"]["cuda_driver"].split(".")
+        renamed_cuda = f"{major}.{int(minor) + 1}"
+        rel = self.release_for(new, rename={f"cuda-{major}.{minor}": f"cuda-{renamed_cuda}"})
         verify, _ = self.verify_from(rel)
         p = self.run_check(rel, verify)
         self.assertTrue(p.body.startswith("## ⚠ Assets that need a decision"), p.body[:200])
-        self.assertIn("cuda-13.5", p.body, "a suggestion")
+        self.assertIn(f"cuda-{renamed_cuda}", p.body, "a suggestion")
         p.changes.write()
         for v in self.pins()["variants"]:
             want = old if v["variant"] == "cuda-13" else new
