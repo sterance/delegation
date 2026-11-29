@@ -31,8 +31,7 @@ checks:
       - { file: client/Cargo.toml, pattern: '^rust-version = "(?P<version>[\d.]+)"$' }
       - { file: server/Cargo.toml, pattern: '^rust-version = "(?P<version>[\d.]+)"$' }
       - { file: protocol/Cargo.toml, pattern: '^rust-version = "(?P<version>[\d.]+)"$' }
-      - { file: client/Dockerfile, pattern: '\brust:(?P<version>[\d.]+)-slim-\w+', docker_image: library/rust }
-      - { file: server/Dockerfile, pattern: '\brust:(?P<version>[\d.]+)-slim-\w+', docker_image: library/rust }
+      - { file: Dockerfile, pattern: '\brust:(?P<version>[\d.]+)-slim-\w+', docker_image: library/rust }
       - { file: README.md, pattern: 'pinned in `rust-toolchain\.toml` \((?P<version>[\d.]+)\)' }
     notes: |
       CI and the Windows build read `rust-toolchain.toml`.
@@ -46,7 +45,7 @@ checks:
     type: node-lts
     edits:
       - { file: frontend/.nvmrc, pattern: '\A(?P<version>\d+)$' }
-      - { file: server/Dockerfile, pattern: '\bnode:(?P<version>\d+)-alpine\b', docker_image: library/node }
+      - { file: Dockerfile, pattern: '\bnode:(?P<version>\d+)-alpine\b', docker_image: library/node }
     notes: |
       CI's frontend job reads `frontend/.nvmrc`; the server image builds the
       frontend with `node:<major>-alpine`.
@@ -68,16 +67,23 @@ checks:
       (`Inno Setup <major>`) and `installer/delegation.iss` need updating on
       this branch.
 
+  # The Dockerfile installs it to cache the dependency layer.
+  - name: cargo-chef
+    type: github-release
+    repo: LukeMathWalker/cargo-chef
+    edits:
+      - { file: Dockerfile, pattern: 'cargo install cargo-chef --locked --version (?P<version>\d+\.\d+\.\d+)' }
+    notes: |
+      Only the Docker builds use it. **Test:** this PR's `docker` CI job.
+
   # An issue, not a PR: moving the base changes glibc and the system libraries
   # the downloaded llama.cpp builds load.
   - name: debian
     type: debian-stable
     mode: issue
     edits:
-      - { file: client/Dockerfile, pattern: '\bdebian:(?P<version>[a-z]+)-slim\b' }
-      - { file: server/Dockerfile, pattern: '\bdebian:(?P<version>[a-z]+)-slim\b' }
-      - { file: client/Dockerfile, pattern: '\brust:[\d.]+-slim-(?P<version>[a-z]+)\b', docker_image: library/rust }
-      - { file: server/Dockerfile, pattern: '\brust:[\d.]+-slim-(?P<version>[a-z]+)\b', docker_image: library/rust }
+      - { file: Dockerfile, pattern: '\bdebian:(?P<version>[a-z]+)-slim\b' }
+      - { file: Dockerfile, pattern: '\brust:[\d.]+-slim-(?P<version>[a-z]+)\b', docker_image: library/rust }
     notes: |
       llama-server needs:
 
@@ -88,8 +94,8 @@ checks:
         for the Vulkan image.
 
       To move: change the codename in the `debian:<codename>-slim` images and
-      the Rust images' suffix; check every apt package in `client/Dockerfile`
-      and `server/Dockerfile` still exists under that name; build both images
+      the Rust images' suffix; check every apt package in `Dockerfile` still
+      exists under that name; build both images
       and run a model on the CPU build, on CUDA
       (`client/docker-compose.gpu.yml`) and on Vulkan
       (`client/docker-compose.amd.yml`); run the server image; update the

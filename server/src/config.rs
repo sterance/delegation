@@ -387,10 +387,14 @@ impl Settings {
         }
 
         // ---- http: origins, cookies, client IPs ----
-        let public_origin = p.origin("PUBLIC_ORIGIN", "https://llm.smith-c.com");
+        // No default origin: every deployment has its own, and a wrong one breaks
+        // logins (the Origin check) and reset links.
+        let public_origin = p.required_origin("PUBLIC_ORIGIN");
         let extra_origins = p.origin_list("EXTRA_ALLOWED_ORIGINS");
         let cookie_secure = p.bool("COOKIE_SECURE", true);
-        let trust_cf_ip = p.bool("TRUST_CF_CONNECTING_IP", true);
+        // Off unless the deployment says every request comes through Cloudflare:
+        // trusting the header anywhere else lets anyone forge their address.
+        let trust_cf_ip = p.bool("TRUST_CF_CONNECTING_IP", false);
 
         // ---- auth ----
         let idle_hours = p.int("SESSION_IDLE_TIMEOUT_HOURS", 168, 1);
@@ -976,6 +980,19 @@ impl Parser<'_> {
         })
     }
 
+    /// An origin with no default: a missing one is an error.
+    fn required_origin(&mut self, key: &str) -> String {
+        const PLACEHOLDER: &str = "https://example.invalid";
+        if (self.lookup)(key).is_none_or(|v| v.trim().is_empty()) {
+            self.errors.push(format!(
+                "{key} is required: the site's origin as browsers see it, e.g. https://delegation.example.com \
+                 or http://127.0.0.1:7070 (no path)"
+            ));
+            return PLACEHOLDER.to_string();
+        }
+        self.origin(key, PLACEHOLDER)
+    }
+
     /// Comma-separated origins; blank entries are skipped.
     fn origin_list(&mut self, key: &str) -> Vec<String> {
         let raw = self.string(key, "");
@@ -1005,8 +1022,12 @@ impl Parser<'_> {
 mod tests {
     use super::*;
 
+    /// The origin `parse` supplies when a test doesn't set PUBLIC_ORIGIN (which has no default).
+    const TEST_ORIGIN: &str = "https://delegation.test";
+
     fn parse(pairs: &[(&str, &str)]) -> Result<Settings, Vec<String>> {
-        let map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let mut map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        map.entry("PUBLIC_ORIGIN".into()).or_insert_with(|| TEST_ORIGIN.into());
         Settings::parse(|key| map.get(key).cloned())
     }
 
@@ -1075,10 +1096,10 @@ mod tests {
         assert_eq!(
             s.http,
             HttpSettings {
-                public_origin: "https://llm.smith-c.com".into(),
+                public_origin: TEST_ORIGIN.into(),
                 extra_allowed_origins: vec![],
                 cookie_secure: true,
-                trust_cf_connecting_ip: true,
+                trust_cf_connecting_ip: false,
             }
         );
         assert_eq!(
@@ -1273,9 +1294,14 @@ mod tests {
         assert!(!s.http.origin_allowed("null"));
         assert!(!s.http.origin_allowed("http://localhost:5174"));
 
-        rejects(&[("PUBLIC_ORIGIN", "llm.smith-c.com")], "PUBLIC_ORIGIN");
-        rejects(&[("PUBLIC_ORIGIN", "https://llm.smith-c.com/app")], "PUBLIC_ORIGIN");
-        rejects(&[("PUBLIC_ORIGIN", "ftp://llm.smith-c.com")], "PUBLIC_ORIGIN");
+        rejects(&[("PUBLIC_ORIGIN", "llm.example.com")], "PUBLIC_ORIGIN");
+        rejects(&[("PUBLIC_ORIGIN", "https://llm.example.com/app")], "PUBLIC_ORIGIN");
+        rejects(&[("PUBLIC_ORIGIN", "ftp://llm.example.com")], "PUBLIC_ORIGIN");
+        rejects(&[("PUBLIC_ORIGIN", "  ")], "PUBLIC_ORIGIN");
+        // Required: no deployment's origin is a sensible default for another
+        let missing = Settings::parse(|_| None).unwrap_err();
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert!(missing[0].starts_with("PUBLIC_ORIGIN is required"), "{missing:?}");
         rejects(
             &[("EXTRA_ALLOWED_ORIGINS", "http://ok.test,http://bad.test:x")],
             "EXTRA_ALLOWED_ORIGINS",
@@ -1356,8 +1382,7 @@ mod tests {
                 .trim_end_matches(']')
         );
         assert!(catalog_from_json(&twice, 2048).unwrap_err()[0].contains("used twice"));
-        let errors =
-            Settings::parse(|k| (k == "MODEL_CATALOG_PATH").then(|| "/nonexistent/catalog.json".into())).unwrap_err();
+        let errors = parse(&[("MODEL_CATALOG_PATH", "/nonexistent/catalog.json")]).unwrap_err();
         assert!(errors.iter().any(|e| e.contains("MODEL_CATALOG_PATH")), "{errors:?}");
     }
 

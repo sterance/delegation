@@ -400,9 +400,12 @@ mod tests {
             header::COOKIE,
             HeaderValue::from_static("theme=dark; delegation_session=abc; other=1"),
         );
-        let settings = crate::config::Settings::parse(|k| (k == "COOKIE_SECURE").then(|| "false".into())).unwrap();
+        let origin = |k: &str| (k == "PUBLIC_ORIGIN").then(|| "https://delegation.test".to_string());
+        let settings =
+            crate::config::Settings::parse(|k| origin(k).or_else(|| (k == "COOKIE_SECURE").then(|| "false".into())))
+                .unwrap();
         assert_eq!(read_session_cookie(&headers, &settings).as_deref(), Some("abc"));
-        let secure = crate::config::Settings::parse(|_| None).unwrap();
+        let secure = crate::config::Settings::parse(origin).unwrap();
         assert_eq!(read_session_cookie(&headers, &secure), None, "the secure name differs");
 
         let (token, hash) = new_session_token();

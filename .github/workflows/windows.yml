@@ -40,6 +40,10 @@ jobs:
       # and unsigned when it's unset. Only pushes to main are ever signed
       # (never PR code); everything else is "none".
       SIGNING: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.WINDOWS_SIGNING || 'none' }}
+      # The test build keeps line numbers but not full debug info, which on
+      # Windows is most of the cached target/ (879 MB, ~35s to restore). The
+      # release build is unaffected.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
       # The version in rust-toolchain.toml (as in ci.yml).
@@ -50,7 +54,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: ${{ steps.toolchain.outputs.version }}
+      # PRs restore main's cache but don't save their own copy.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Test
         run: cargo test -p delegation-client
@@ -140,7 +147,14 @@ jobs:
           function Get-InnoVersion {
             if (-not (Test-Path $iscc)) { return 'none' }
             $v = (Get-Item $iscc).VersionInfo
-            "$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart)"
+            if ($v.FileMajorPart -gt 0) { return "$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart)" }
+            # ISCC.exe's file version reads 0.0.0, which made every run reinstall
+            # the version the runner already had (~18s). Chocolatey installed the
+            # runner's copy and records its version. The build step still checks
+            # the compiler's own version.
+            $c = choco list innosetup --exact --limit-output 2>$null | Where-Object { $_ -match '^innosetup\|' } | Select-Object -First 1
+            if ($c -match '^innosetup\|(.+)$') { return $Matches[1].Trim() }
+            return 'unknown'
           }
           $have = Get-InnoVersion
           Write-Output "Inno Setup: pinned $want, runner has $have"
