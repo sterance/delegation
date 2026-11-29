@@ -1,13 +1,17 @@
-# Builds the Windows tray client and its installer. ci.yml calls this after
-# its checks pass, for PRs and pushes to main; it can also be run by hand, which
-# skips CI. Pushes to main also sign both (see "Signing" below and
-# installer/SIGNING.md) and publish them as a GitHub Release (tag
-# v<APP_VERSION>), marked latest; for PRs and manual runs, download the
+# Tests and builds the Windows tray client and its installer. ci.yml calls
+# this alongside its other checks, for PRs and pushes to main; it can also be
+# run by hand. Pushes to main also sign both (see "Signing" below and
+# installer/SIGNING.md), and ci.yml's release job publishes them as a GitHub
+# Release once every check has passed; for PRs and manual runs, download the
 # unsigned builds from the run's "Artifacts" section instead.
 name: Windows
 
 on:
   workflow_call:
+    # For ci.yml's release job, which writes them in the release notes.
+    outputs:
+      signing: { description: "none, signpath or self-signed", value: "${{ jobs.tray.outputs.signing }}" }
+      thumbprint: { description: "The self-signed certificate's SHA-1 thumbprint", value: "${{ jobs.tray.outputs.thumbprint }}" }
     secrets:
       SIGNPATH_API_TOKEN:
         required: false
@@ -17,7 +21,8 @@ on:
         required: false
   workflow_dispatch:
 
-# Read-only by default; only the release job below can write.
+# Read-only: this runs PR code, and publishing (which writes) is ci.yml's
+# release job.
 permissions:
   contents: read
 
@@ -250,54 +255,3 @@ jobs:
           name: DelegationTray-signing-certificate
           path: installer/Output/DelegationTray-signing-certificate.cer
           if-no-files-found: error
-
-  # Only pushes to main publish a release: PR builds and manual runs stay as
-  # artifacts. Kept as a separate job so the build job (which runs PR code)
-  # never gets write access.
-  release:
-    needs: tray
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      # Same run, so the same number as the build job's APP_VERSION.
-      VERSION: 0.1.0.${{ github.run_number }}
-      SIGNING: ${{ needs.tray.outputs.signing }}
-      THUMBPRINT: ${{ needs.tray.outputs.thumbprint }}
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: DelegationTray-*
-          merge-multiple: true
-          path: dist
-
-      - name: Publish release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        # A re-run keeps the same run_number, so the release may already
-        # exist: then replace its files instead of failing on the tag.
-        run: |
-          policy="Code signing policy: https://github.com/$GITHUB_REPOSITORY#code-signing-policy"
-          case "$SIGNING" in
-            signpath)
-              signing="Free code signing provided by SignPath.io, certificate by SignPath Foundation. $policy" ;;
-            self-signed)
-              signing="Signed with the project's self-signed certificate (SHA-1 thumbprint $THUMBPRINT, included as DelegationTray-signing-certificate.cer). Windows doesn't trust it by default, so SmartScreen still warns (More info, then Run anyway). $policy" ;;
-            *)
-              signing="Not code signed: SmartScreen will warn (More info, then Run anyway)." ;;
-          esac
-          # The certificate is only there for self-signed releases.
-          shopt -s nullglob
-          files=(dist/*.exe dist/*.cer)
-          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "v$VERSION" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --latest
-          else
-            gh release create "v$VERSION" "${files[@]}" \
-              --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
-              --title "Delegation tray $VERSION" \
-              --notes "Windows tray client built from $GITHUB_SHA. Install with DelegationTray-Setup-$VERSION.exe, or run the portable exe without installing. $signing" \
-              --latest
-          fi
