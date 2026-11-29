@@ -26,7 +26,7 @@ RUN npm run build
 # `cargo build`, which needs a C compiler — build-essential provides that.
 # The runtime images need nothing extra: bundled SQLite is statically
 # linked into the server binary, so there's no system SQLite dependency.
-FROM rust:1.99.1-slim-bookworm AS chef
+FROM rust:1.99.1-slim-trixie AS chef
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
     && rm -rf /var/lib/apt/lists/*
 # cargo-chef splits the build in two layers: the dependencies (cached by
@@ -55,7 +55,7 @@ COPY client ./client
 RUN cargo build --release --locked --bin delegation-server --bin delegation-client
 
 # ---- runtime base, shared by both images ----
-FROM debian:bookworm-slim AS runtime-base
+FROM debian:trixie-slim AS runtime-base
 
 # ---- client ----
 FROM runtime-base AS client
@@ -63,15 +63,16 @@ FROM runtime-base AS client
 # AMD/Intel GPU PCI IDs into model names for the hardware report.
 # rustls-tls-webpki-roots (enabled in Cargo.toml) bundles its own CA
 # roots, so no ca-certificates package is needed purely for TLS to work.
-# libssl3 and libgomp1 are for llama-server, which the client downloads
+# libssl3t64 and libgomp1 are for llama-server, which the client downloads
 # (pinned release, checked by hash) the first time a model is installed.
 # The release is built on Ubuntu; it needs glibc 2.34 and GCC 12's
-# libstdc++, both of which bookworm has. The CUDA builds need nothing
-# more here: the NVIDIA Container Toolkit mounts the driver
+# libstdc++ or newer: trixie has glibc 2.41 and GCC 14. (trixie renamed
+# libssl3 to libssl3t64 in Debian's 64-bit time_t transition.) The CUDA
+# builds need nothing more here: the NVIDIA Container Toolkit mounts the driver
 # (docker-compose.gpu.yml), and the CUDA runtime comes from the pinned
 # `cudart` archive.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends pciutils libssl3 libgomp1 \
+    && apt-get install -y --no-install-recommends pciutils libssl3t64 libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/target/release/delegation-client /usr/local/bin/delegation-client
@@ -90,8 +91,7 @@ ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 
 # ---- client for AMD/Intel GPUs: the Vulkan loader and Mesa's drivers ----
 # Only in this stage (docker-compose.amd.yml builds it), because Mesa pulls
-# in LLVM: about 250 MB (47 packages on bookworm) that CPU-only and NVIDIA machines don't
-# need.
+# in LLVM: a few hundred MB that CPU-only and NVIDIA machines don't need.
 FROM client AS vulkan
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers \
