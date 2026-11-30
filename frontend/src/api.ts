@@ -284,7 +284,17 @@ export interface Cpu {
   max_mhz: number | null
   physical_cores: number | null
   logical_cores: number | null
+  /** x86_64 only; missing from older clients. */
+  avx512?: Avx512 | null
 }
+
+/**
+ * Whether programs can use AVX-512. `disabled_by_os`: the CPU has it but
+ * the OS hasn't enabled it; the client then keeps llama.cpp on its
+ * non-AVX-512 CPU code.
+ */
+export type Avx512 = 'enabled' | 'disabled_by_os' | 'unsupported'
+
 
 export interface Memory {
   total_bytes: number | null

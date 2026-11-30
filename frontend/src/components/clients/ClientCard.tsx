@@ -12,7 +12,7 @@ import Stack from "@mui/material/Stack";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import { MAX_FRIENDLY_NAME_LENGTH, type Client, type DashboardConfig, type HardwareSpecs } from "../../api";
-import { MISSING, formatCpu, formatDisk, formatGib, formatGpu, formatMemory } from "../../utils/format";
+import { MISSING, formatAvx512, formatCpu, formatDisk, formatGib, formatGpu, formatMemory } from "../../utils/format";
 import { latestSample, metricsGpuCount, type History } from "../../hooks/useClients";
 import ClientModels from "./ClientModels";
 import ClientUsage from "./ClientUsage";
@@ -79,7 +79,17 @@ function JobDot({ jobs, periodMs }: { jobs: number; periodMs: number }) {
   );
 }
 
-function DetailRow({ label, value, title }: { label: string; value: string; title?: string }) {
+function DetailRow({
+  label,
+  value,
+  title,
+  color,
+}: {
+  label: string;
+  value: string;
+  title?: string;
+  color?: string;
+}) {
   return (
     <Stack
       direction="row"
@@ -96,6 +106,7 @@ function DetailRow({ label, value, title }: { label: string; value: string; titl
       <Typography
         variant="body2"
         title={title}
+        color={color}
         sx={{ textAlign: "right", minWidth: 0, overflowWrap: "anywhere" }}
       >
         {value}
@@ -132,6 +143,13 @@ function Hardware({ specs }: { specs: HardwareSpecs | null }) {
         value={formatCpu(specs.cpu)}
         title={specs.cpu?.model ?? undefined}
       />
+      {specs.cpu?.avx512 && (
+        <DetailRow
+          label="AVX-512"
+          {...formatAvx512(specs.cpu.avx512)}
+          color={specs.cpu.avx512 === "disabled_by_os" ? "warning.main" : undefined}
+        />
+      )}
       <DetailRow
         label="RAM"
         value={formatMemory(specs.memory)}

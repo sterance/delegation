@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
+pub mod cpu_features;
 #[cfg(target_os = "linux")]
 mod linux;
 mod nvidia;
@@ -88,6 +89,7 @@ pub fn collect() -> MachineInfo {
             max_mhz: None,
             physical_cores: sysinfo::System::physical_core_count().ok().map(|n| n as u32),
             logical_cores: Some(sys.cpus().len() as u32).filter(|&n| n > 0),
+            avx512: None,
         });
         specs.memory = Some(Memory {
             total_bytes: Some(sys.total_memory()).filter(|&b| b > 0),
@@ -99,6 +101,10 @@ pub fn collect() -> MachineInfo {
     linux::fill(&mut specs);
     #[cfg(windows)]
     windows::fill(&mut specs);
+
+    if let Some(avx512) = cpu_features::avx512() {
+        specs.cpu.get_or_insert_with(Cpu::default).avx512 = Some(avx512);
+    }
 
     MachineInfo { os: os_name(), specs }
 }
@@ -127,10 +133,16 @@ fn os_name() -> String {
 fn summary(machine: &MachineInfo) -> String {
     let s = &machine.specs;
     format!(
-        "{}: {}, {} logical CPUs, RAM {}, {} GPU(s), {} disk(s)",
+        "{}: {}, {} logical CPUs, AVX-512 {}, RAM {}, {} GPU(s), {} disk(s)",
         machine.os,
         s.cpu.as_ref().and_then(|c| c.model.as_deref()).unwrap_or("unknown CPU"),
         s.cpu.as_ref().and_then(|c| c.logical_cores).unwrap_or(0),
+        match s.cpu.as_ref().and_then(|c| c.avx512) {
+            Some(protocol::hardware::Avx512::Enabled) => "enabled",
+            Some(protocol::hardware::Avx512::DisabledByOs) => "DISABLED BY THE OS",
+            Some(protocol::hardware::Avx512::Unsupported) => "not supported",
+            None => "n/a",
+        },
         s.memory
             .as_ref()
             .and_then(|m| m.standard.as_deref())

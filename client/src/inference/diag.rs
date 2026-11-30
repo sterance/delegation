@@ -438,7 +438,7 @@ fn bisect(variant: &str, exe: &Path) -> Option<String> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
+        if name.starts_with('.') || name.ends_with(super::cpu_backends::DISABLED) {
             continue;
         }
         if backend_library(&name) {

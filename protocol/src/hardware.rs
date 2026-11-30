@@ -25,6 +25,21 @@ pub struct Cpu {
     pub max_mhz: Option<u32>,
     pub physical_cores: Option<u32>,
     pub logical_cores: Option<u32>,
+    /// x86_64 only; None from other CPUs and from older clients.
+    pub avx512: Option<Avx512>,
+}
+
+/// Whether programs can use AVX-512.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Avx512 {
+    /// The CPU has it and the OS has enabled its registers.
+    Enabled,
+    /// The CPU has it (CPUID says so) but the OS hasn't enabled its
+    /// registers (XCR0), so using it crashes with an illegal instruction.
+    DisabledByOs,
+    /// The CPU doesn't have it.
+    Unsupported,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
