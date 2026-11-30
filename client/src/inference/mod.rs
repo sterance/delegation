@@ -17,6 +17,7 @@
 //! - `echo`: the built-in test model
 
 pub mod commands;
+pub mod diag;
 pub mod echo;
 pub mod llama_cpp;
 pub mod process;
