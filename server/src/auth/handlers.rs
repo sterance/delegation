@@ -477,8 +477,8 @@ pub async fn delete_user(
         return Err(ApiError::bad_request("You can't delete your own account."));
     }
     // Stop their replies first, so nothing writes to rows being deleted, and
-    // fail anyone else's replies pinned to their clients (the admin's),
-    // which go with the account.
+    // fail anyone else's replies pinned to their clients (the admin's, and
+    // their borrowers'), which go with the account.
     state.replies.cancel_owner(&user_id).await;
     let id = user_id.clone();
     let their_clients = state.db.call(move |c| store::client_ids_of(c, &id)).await?;

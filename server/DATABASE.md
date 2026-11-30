@@ -145,6 +145,29 @@ refers to are deleted after 30 days, at startup and daily.
 
 Migration 5 only adds tables, so it keeps `min_compatible_version` at 4.
 
+**`client_grants`** (migration 6): clients lent by their owners to other
+users, one row per client and borrower. `src/access.rs` joins it into "the
+clients this user can see", so a loan gives the borrower `View` and `Use`,
+and `Pool` when `pool` is 1; `src/grants.rs` reads and writes it. Revoking a
+loan (or giving it back) deletes its row; the server log keeps the history.
+
+| Column | Meaning |
+|---|---|
+| `id` | A UUID: the loan's id in the API. |
+| `client_id` | The client lent. Deleting the client deletes its loans. |
+| `borrower_user_id` | Who it's lent to. Deleting the user deletes their loans. `UNIQUE (client_id, borrower_user_id)`: one loan per pair, and the index for lookups by client; `client_grants_by_borrower` is for lookups by borrower. |
+| `pool` | 1: it also takes the borrower's pooled and Auto jobs. 0: only jobs sent straight to it. |
+| `created_at` | When it was lent. |
+
+There's no `granted_by`: only the owner can lend, and clients never change
+owner. The database doesn't stop a loan to the client's owner or to the
+admin; the API refuses both, and `access::client_access` puts Owner and
+Admin ahead of a loan anyway.
+
+Migration 6 only adds a table, so it keeps `min_compatible_version` at 4. A
+rollback to the version-5 build ignores the table: loans stop having any
+effect until the newer build is back.
+
 ### Migration 4 is breaking
 
 Migration 4 rebuilds `jobs` (with `rebuilds_tables: true`) so `target_kind`

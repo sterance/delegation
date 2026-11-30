@@ -303,7 +303,12 @@ async fn check_target(state: &AppState, user: &User, target: &Target) -> ApiResu
             {
                 Check::Allowed(row) => row,
                 Check::Denied => return Err(ApiError::forbidden("You can't chat with that client.")),
-                Check::Hidden => return Err(ApiError::new(StatusCode::NOT_FOUND, "That client doesn't exist.")),
+                Check::Hidden => {
+                    return Err(ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "That client doesn't exist, or isn't lent to you any more.",
+                    ))
+                }
             };
             let Some(conn) = state.live.sender(client_id) else {
                 return Err(ApiError::conflict(format!("{} isn't connected.", row.friendly_name)));

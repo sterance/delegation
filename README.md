@@ -28,6 +28,18 @@ the client, through the server, to the browser.
   - a hardware report: CPU, RAM, GPUs, disks, OS and swap
 - Owners can rename or delete their clients. The admin sees everyone's.
 
+**Sharing**
+- An owner can lend a client to another user by typing their username.
+  The borrower sees its card (hardware, live usage, models) and can chat
+  with it, but can't rename or delete it, lend it on, or change its models
+  or runtime. They can give it back at any time.
+- Each loan has a switch for whether the client also takes the borrower's
+  Auto and "any client" replies, or only replies sent straight to it.
+- The owner can stop lending at any time (and the admin can revoke any
+  loan). Replies the client is already writing for the borrower finish;
+  their replies waiting for that client fail; their Auto and "any client"
+  replies go to another client in their pool.
+
 **Models**
 - A client card's *Models* section lists that client's models, and
   cancels and deletes them. It shows download progress, disk use and the
@@ -97,7 +109,6 @@ the client, through the server, to the browser.
   attempts. [`server/JOBS.md`](server/JOBS.md) has the details.
 
 Not built yet:
-- lending a client to other users
 - ROCm, SYCL and Metal builds (AMD and Intel GPUs use Vulkan)
 - choosing which GPUs a multi-GPU machine uses
 

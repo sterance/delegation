@@ -634,7 +634,8 @@ impl ReplyRunner {
     }
 
     /// The scheduler gave up on a queued reply: it wasn't placed before its
-    /// deadline, or the client it's pinned to no longer exists.
+    /// deadline, or the client it's pinned to no longer exists (or is no
+    /// longer lent to the reply's owner).
     pub fn fail_queued(&self, message_id: &str, ticket: u64, error: String) {
         let mut inner = self.lock();
         let waiting = inner
@@ -771,6 +772,19 @@ impl ReplyRunner {
         self.end_all(
             |hub| hub.target.pinned_client() == Some(client_id),
             || Ending::failed("That client was deleted.".into()),
+        )
+        .await;
+    }
+
+    /// A loan ended: `owner_user_id`'s replies still waiting for `client_id`
+    /// fail, since they can't run there any more. Ones it's already working
+    /// on finish (access decides where a reply may start, never whether it
+    /// runs), and pooled or Auto ones stay queued for the rest of the pool.
+    /// Ending a queued reply takes it out of the scheduler's queue.
+    pub async fn fail_queued_pinned_to(&self, client_id: &str, owner_user_id: &str, error: String) {
+        self.end_all(
+            |hub| hub.target.pinned_client() == Some(client_id) && hub.owner_user_id == owner_user_id && !hub.working(),
+            || Ending::failed(error.clone()),
         )
         .await;
     }

@@ -443,7 +443,10 @@ impl Scheduler {
                 failures.push(Failure {
                     subject: entry.subject,
                     ticket: entry.ticket,
-                    error: "That client no longer exists.".into(),
+                    // Deleted, or no longer lent to the job's owner.
+                    // (Deleting a client fails its pinned jobs first, with
+                    // a clearer message.)
+                    error: "You can no longer use that client.".into(),
                 });
                 continue;
             }

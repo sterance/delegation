@@ -85,12 +85,13 @@ All three go through the same queue and the same scheduler.
 **Who is in a user's pool** is decided in `src/access.rs`
 (`ClientAction::Pool`), like every other decision about clients:
 
-- An ordinary user's pool is the clients they own.
+- An ordinary user's pool is the clients they own, plus clients lent to
+  them with the loan's `pool` switch on. A loan with it off gives `Use`
+  only: the borrower can send replies straight to the client, but their
+  pooled and Auto jobs never land there.
 - The admin has access to everything, so the admin's pool is **every client
   in the deployment**: the admin's pooled and Auto jobs may run on anyone's
   client.
-- When lending arrives, a borrower will get `Pool` along with `Use`. The
-  lines are there, commented out.
 
 **Access decides where, never whether.** Access only decides which clients
 a job may run on. It never lets a job jump the queue: the admin's jobs wait
@@ -445,18 +446,47 @@ non-inference GPU jobs). What it would take:
 
 ## Lending and fairness
 
-Pool access is checked again at every placement, so when lending exists,
-revoking a loan stops new placements on that client straight away. What
-happens to an attempt already running on it is still the lending spec's open
-question.
+Access is checked again at every placement (`access::placement_clients`),
+so revoking a loan, or switching its `pool` flag off, stops new placements
+of the borrower's jobs on that client straight away. When a loan ends
+(revoked by the owner or the admin, or given back by the borrower):
+
+| The borrower's job | What happens |
+|---|---|
+| Running or assigned on the client (any target) | It finishes. The attempt isn't interrupted. |
+| Queued, pinned to the client | Fails now with "{owner} stopped lending {client} to you." (or "You gave back {client}." if the borrower ended it). |
+| Queued, pooled or Auto | Stays queued. It won't be placed on the client again, so it runs on another client in the borrower's pool, or times out after `JOB_QUEUE_TIMEOUT_SECS` as usual. |
+| Running, then lost (disconnect or timeout) after the loan ended | Re-queued as usual. A pinned one then fails at the next placement ("You can no longer use that client."); a pooled one goes elsewhere. |
+
+Why running attempts finish:
+
+- Access decides where a job may start, never whether it runs. A running
+  attempt was placed legitimately.
+- A reply is bounded by `INFERENCE_MAX_TOKENS`, `CHAT_MAX_REPLY_CHARS` and
+  the idle timeout, so the owner waits at most one reply per running
+  attempt, and at most `CHAT_MAX_ACTIVE_REPLIES_PER_USER` of those.
+- Stopping mid-reply throws away work that has to be redone elsewhere. A
+  clean stop that doesn't use up an attempt would also need a new
+  `AttemptOutcome` variant, and so a table-rebuild migration of
+  `job_attempts`, for little gain.
+- An owner who needs the machine *now* already has a hard stop: quitting the
+  client app closes the connection, and the "lost" path re-queues pooled
+  replies elsewhere.
+
+The DELETE removes the loan's row first, then fails the borrower's queued
+pinned replies (`Replies::fail_queued_pinned_to`, which also takes them out
+of the scheduler's queue). A placement pass that runs in between fails them
+with the scheduler's "You can no longer use that client." instead.
 
 Placement is first in, first out across all users, with no priorities or
 preemption, the admin included: access decides where a job may run, never
-whether it goes first. Ordinary users never compete for a client, since
-their pools are their own clients. The admin's pool is every client, so the
-admin's jobs do compete with owners for their clients, and simply wait their
-turn. Once clients can be lent, borrowers and owners will compete too, and
-the queue will need fairness between users.
+whether it goes first. The admin's pool is every client, so the admin's jobs
+compete with owners for their clients, and simply wait their turn. Owners
+and borrowers now compete for a lent client in the same way. At most
+`CHAT_MAX_ACTIVE_REPLIES_PER_USER` of a borrower's replies can be running or
+queued at once, which bounds how many of them can occupy it. There's no
+fairness between owners and borrowers yet (such as owners first on their own
+clients).
 
 Also out of scope for now: hardware requirements beyond "offers the model",
 a per-client concurrency limit, installing a model on an idle client so it

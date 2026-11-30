@@ -4487,3 +4487,501 @@ async fn the_priority_list_saves_resets_and_takes_in_new_models() {
         pairs(&[("big-70b", true), (BIG_MODEL, true), (TEST_MODEL, true), ("echo", true)])
     );
 }
+
+// ---------------- lending ----------------
+
+/// A model only on the lent client, so it shows whether that client is in
+/// someone's Auto list (echo is in everyone's while it's on).
+const LENT_MODEL: &str = "lent-model";
+
+/// Carol's connected client ("carol-pc", offering echo and [`LENT_MODEL`])
+/// lent to Alice, who has no client of her own.
+struct Lending {
+    app: TestApp,
+    admin: String,
+    carol: String,
+    alice: String,
+    client: String,
+    conn: ConnHandle,
+    grant: String,
+}
+
+async fn carol_lends_to_alice(app: TestApp, pool: bool) -> Lending {
+    let admin = app.setup_admin().await;
+    let carol = app.signup("carol").await;
+    let alice = app.signup("alice").await;
+    let client = app.enroll(&carol, "carol-pc").await;
+    let conn = app.connect_with(
+        &client,
+        vec![
+            model("echo", Backend::Echo, ModelState::Loaded),
+            model(LENT_MODEL, Backend::LlamaCpp, ModelState::Available),
+        ],
+    );
+    let r = app
+        .post(
+            &format!("/api/clients/{client}/loans"),
+            Some(&carol),
+            json!({ "username": "alice", "pool": pool }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json);
+    assert_eq!(
+        (&r.json["borrower"]["username"], &r.json["pool"]),
+        (&json!("alice"), &json!(pool))
+    );
+    let grant = r.json["grant_id"].as_str().unwrap().to_string();
+    Lending {
+        app,
+        admin,
+        carol,
+        alice,
+        client,
+        conn,
+        grant,
+    }
+}
+
+impl Lending {
+    fn loan_path(&self, grant: &str) -> String {
+        format!("/api/clients/{}/loans/{grant}", self.client)
+    }
+
+    async fn cards(&self, cookie: &str) -> Vec<Value> {
+        self.app.get("/api/clients", cookie).await.json["clients"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    /// A send that's answered (or refused) without streaming.
+    async fn send(&self, cookie: &str, target: Value) -> Resp {
+        self.app
+            .post(
+                &format!("/api/conversations/{}/messages", new_id()),
+                Some(cookie),
+                json!({ "content": "hi", "parent_id": null, "target": target }),
+            )
+            .await
+    }
+
+    async fn revoke(&self, cookie: &str, grant: &str) -> StatusCode {
+        self.app.delete(&self.loan_path(grant), cookie).await.status
+    }
+}
+
+#[tokio::test]
+async fn an_owner_lends_a_client_and_the_borrower_sees_it() {
+    let l = carol_lends_to_alice(test_app(&[]).await, true).await;
+
+    let alices = l.cards(&l.alice).await;
+    assert_eq!(alices.len(), 1);
+    let card = &alices[0];
+    assert_eq!(card["client_id"], l.client);
+    assert_eq!(
+        (&card["access"], &card["owner"]["username"]),
+        (&json!("borrower"), &json!("carol"))
+    );
+    assert_eq!(
+        (&card["can_use"], &card["can_manage"], &card["can_lend"]),
+        (&json!(true), &json!(false), &json!(false))
+    );
+    assert_eq!(card["loan"], json!({ "grant_id": l.grant, "pool": true }));
+    assert_eq!(card["loans"], json!([]), "borrowers don't see the loan list");
+    assert_eq!(card["connected"], true);
+
+    let carols = l.cards(&l.carol).await;
+    let card = &carols[0];
+    assert_eq!(
+        (&card["access"], &card["can_manage"], &card["can_lend"], &card["loan"]),
+        (&json!("owner"), &json!(true), &json!(true), &Value::Null)
+    );
+    let loans = card["loans"].as_array().unwrap();
+    assert_eq!(loans.len(), 1);
+    assert_eq!(
+        (
+            &loans[0]["grant_id"],
+            &loans[0]["borrower"]["username"],
+            &loans[0]["pool"]
+        ),
+        (&json!(l.grant), &json!("alice"), &json!(true))
+    );
+
+    // The admin sees the loans and may revoke them, but not lend.
+    let admins = l.cards(&l.admin).await;
+    let card = admins.iter().find(|c| c["client_id"] == l.client).unwrap();
+    assert_eq!(
+        (&card["access"], &card["can_manage"], &card["can_lend"]),
+        (&json!("admin"), &json!(true), &json!(false))
+    );
+    assert_eq!(card["loans"].as_array().unwrap().len(), 1);
+
+    // The borrower gets the read-only models view.
+    let models = l.app.get(&format!("/api/clients/{}/models", l.client), &l.alice).await;
+    assert_eq!(models.status, StatusCode::OK);
+    assert_eq!(models.json["can_manage"], false);
+}
+
+#[tokio::test]
+async fn lending_is_only_for_the_owner_and_to_someone_new() {
+    let l = carol_lends_to_alice(test_app(&[]).await, true).await;
+    let app = &l.app;
+    let bob = app.signup("bob").await;
+    app.signup("dave").await;
+    let dave = user_id(app, &l.admin, "dave").await;
+    let r = app
+        .patch(
+            &format!("/api/admin/users/{dave}"),
+            &l.admin,
+            json!({ "disabled": true }),
+        )
+        .await;
+    assert!(r.status.is_success(), "{:?}", r.json);
+
+    let path = format!("/api/clients/{}/loans", l.client);
+    for (cookie, username, status, error) in [
+        (&l.carol, "  ", StatusCode::BAD_REQUEST, Some("Enter a username.")),
+        (
+            &l.carol,
+            "nobody",
+            StatusCode::BAD_REQUEST,
+            Some("There's no user called nobody."),
+        ),
+        (
+            &l.carol,
+            "dave",
+            StatusCode::BAD_REQUEST,
+            Some("There's no user called dave."),
+        ),
+        (
+            &l.carol,
+            "carol",
+            StatusCode::BAD_REQUEST,
+            Some("You already own this client."),
+        ),
+        (
+            &l.carol,
+            "admin",
+            StatusCode::BAD_REQUEST,
+            Some("The admin can already use every client."),
+        ),
+        (
+            &l.carol,
+            " ALICE ",
+            StatusCode::CONFLICT,
+            Some("carol-pc is already lent to alice."),
+        ),
+        (
+            &l.alice,
+            "bob",
+            StatusCode::FORBIDDEN,
+            Some("Only its owner can lend this client."),
+        ),
+        (
+            &l.admin,
+            "bob",
+            StatusCode::FORBIDDEN,
+            Some("Only its owner can lend this client."),
+        ),
+        (&bob, "alice", StatusCode::NOT_FOUND, None),
+    ] {
+        let r = app.post(&path, Some(cookie), json!({ "username": username })).await;
+        assert_eq!(r.status, status, "{username}: {:?}", r.json);
+        if let Some(error) = error {
+            assert_eq!(r.error(), error);
+        }
+    }
+
+    // Changing a loan's pooling is the owner's too.
+    let loan = l.loan_path(&l.grant);
+    for (cookie, status) in [
+        (&l.alice, StatusCode::FORBIDDEN),
+        (&l.admin, StatusCode::FORBIDDEN),
+        (&bob, StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(app.patch(&loan, cookie, json!({ "pool": false })).await.status, status);
+    }
+    let elsewhere = app.enroll(&l.carol, "carol-laptop").await;
+    let r = app
+        .patch(
+            &format!("/api/clients/{elsewhere}/loans/{}", l.grant),
+            &l.carol,
+            json!({ "pool": false }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "not a loan of that client");
+
+    // Pooling is on unless asked otherwise.
+    let r = app.post(&path, Some(&l.carol), json!({ "username": "bob" })).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    assert_eq!(r.json["pool"], true);
+}
+
+#[tokio::test]
+async fn a_borrower_cant_manage_the_lent_client() {
+    let mut l = carol_lends_to_alice(test_app(&[]).await, true).await;
+    let (app, alice, c) = (&l.app, &l.alice, &l.client);
+    let responses = [
+        app.patch(
+            &format!("/api/clients/{c}"),
+            alice,
+            json!({ "friendly_name": "mine now" }),
+        )
+        .await,
+        app.delete(&format!("/api/clients/{c}"), alice).await,
+        app.post(
+            &format!("/api/clients/{c}/models"),
+            Some(alice),
+            hub_install(BARTOWSKI_7B, Q6_K),
+        )
+        .await,
+        app.delete(&format!("/api/clients/{c}/models/{LENT_MODEL}"), alice)
+            .await,
+        app.put(
+            &format!("/api/clients/{c}/models/{LENT_MODEL}/settings"),
+            alice,
+            json!({ "gpu_layers": 20, "context_length": null }),
+        )
+        .await,
+        app.post(
+            &format!("/api/clients/{c}/runtime"),
+            Some(alice),
+            json!({ "variant": "cuda-13" }),
+        )
+        .await,
+        app.post(
+            &format!("/api/clients/{c}/model-commands/x/cancel"),
+            Some(alice),
+            json!({}),
+        )
+        .await,
+    ];
+    for r in responses {
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.json);
+    }
+    assert!(l.conn.outbound.try_recv().is_err(), "nothing reached the client");
+    assert_eq!(l.cards(&l.carol).await[0]["friendly_name"], "carol-pc");
+}
+
+#[tokio::test]
+async fn a_borrower_chats_with_the_lent_client() {
+    let mut l = carol_lends_to_alice(test_app(&[]).await, false).await;
+    let (events, _) = send_and_echo(
+        &l.app,
+        &l.alice,
+        &mut l.conn,
+        &new_id(),
+        json!({ "content": "hello", "parent_id": null, "target": target(&l.client) }),
+    )
+    .await;
+    assert_eq!(ending(&events).1["status"], "completed");
+    assert_eq!(streamed_text(&events), "hello");
+}
+
+#[tokio::test]
+async fn without_pooling_a_loan_takes_only_replies_sent_straight_to_it() {
+    let mut l = carol_lends_to_alice(test_app(&[]).await, false).await;
+    let r = l.send(&l.alice, pool()).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.json);
+    let r = l.send(&l.alice, json!({ "kind": "auto" })).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.json);
+    assert!(!priority_list(&l.app, &l.alice)
+        .await
+        .iter()
+        .any(|(m, _)| m == LENT_MODEL));
+
+    let (_, reader) = start_send(&l.app, &l.alice, "direct", target(&l.client)).await;
+    let (attempt, messages) = next_request(&mut l.conn).await;
+    echo(&l.app, &l.conn, &attempt, &messages);
+    assert_eq!(ending(&reader.await.unwrap()).1["status"], "completed");
+}
+
+#[tokio::test]
+async fn a_pooling_loan_takes_pooled_and_auto_replies_until_switched_off() {
+    let mut l = carol_lends_to_alice(test_app(&[]).await, true).await;
+    let has_lent_model = |list: Vec<(String, bool)>| list.contains(&(LENT_MODEL.to_string(), true));
+    assert!(has_lent_model(priority_list(&l.app, &l.alice).await));
+
+    for target in [pool(), json!({ "kind": "auto" })] {
+        let (_, reader) = start_send(&l.app, &l.alice, "anyone", target).await;
+        let (attempt, messages) = next_request(&mut l.conn).await;
+        echo(&l.app, &l.conn, &attempt, &messages);
+        assert_eq!(ending(&reader.await.unwrap()).1["status"], "completed");
+    }
+
+    let path = l.loan_path(&l.grant);
+    let r = l.app.patch(&path, &l.carol, json!({ "pool": false })).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(l.cards(&l.alice).await[0]["loan"]["pool"], false);
+    assert_eq!(l.send(&l.alice, pool()).await.status, StatusCode::CONFLICT);
+    assert!(!has_lent_model(priority_list(&l.app, &l.alice).await));
+    // Hidden, not forgotten: switched back on, it's back.
+    let r = l.app.patch(&path, &l.carol, json!({ "pool": true })).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert!(has_lent_model(priority_list(&l.app, &l.alice).await));
+}
+
+#[tokio::test]
+async fn revoking_a_loan_lets_running_replies_finish_and_fails_waiting_ones() {
+    let mut l = carol_lends_to_alice(test_app(&[]).await, true).await;
+    let (_, running) = start_send(&l.app, &l.alice, "running", target(&l.client)).await;
+    let (attempt, messages) = next_request(&mut l.conn).await;
+    let (conv, waiting) = start_send(&l.app, &l.alice, "waiting", target(&l.client)).await;
+    queue_of(&l.app, &leaf(&l.app, &l.alice, &conv).await).await;
+    // Carol's own reply waits behind them.
+    let (conv, carols) = start_send(&l.app, &l.carol, "carol's", target(&l.client)).await;
+    queue_of(&l.app, &leaf(&l.app, &l.carol, &conv).await).await;
+    assert_eq!(l.app.state.replies.scheduler().queued_len(), 2);
+
+    assert_eq!(l.revoke(&l.carol, &l.grant).await, StatusCode::NO_CONTENT);
+    let (_, end) = ending(&waiting.await.unwrap());
+    assert_eq!(
+        (&end["status"], &end["error"]),
+        (&json!("failed"), &json!("carol stopped lending carol-pc to you."))
+    );
+    assert_eq!(
+        l.app.state.replies.scheduler().queued_len(),
+        1,
+        "Alice's left the queue; Carol's is still there"
+    );
+    // The running one isn't interrupted.
+    nothing_sent(&mut l.conn).await;
+    echo(&l.app, &l.conn, &attempt, &messages);
+    assert_eq!(ending(&running.await.unwrap()).1["status"], "completed");
+    let (attempt, messages) = next_request(&mut l.conn).await;
+    assert_eq!(messages.last().unwrap().content, "carol's");
+    echo(&l.app, &l.conn, &attempt, &messages);
+    assert_eq!(ending(&carols.await.unwrap()).1["status"], "completed");
+
+    assert!(l.cards(&l.alice).await.is_empty());
+    assert_eq!(l.cards(&l.carol).await[0]["loans"], json!([]));
+    let r = l.send(&l.alice, target(&l.client)).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.error(), "That client doesn't exist, or isn't lent to you any more.");
+}
+
+#[tokio::test]
+async fn a_pooled_reply_waiting_when_the_loan_ends_never_lands_on_the_client() {
+    let app = test_app_tuned(&[], |s| s.jobs.queue_timeout = Duration::from_millis(800)).await;
+    let mut l = carol_lends_to_alice(app, true).await;
+    // Carol's own reply keeps her client busy.
+    let (_, carols) = start_send(&l.app, &l.carol, "carol's", target(&l.client)).await;
+    let (attempt, messages) = next_request(&mut l.conn).await;
+    let (conv, pooled) = start_send(&l.app, &l.alice, "pooled", pool()).await;
+    let reply = leaf(&l.app, &l.alice, &conv).await;
+    queue_of(&l.app, &reply).await;
+
+    assert_eq!(l.revoke(&l.carol, &l.grant).await, StatusCode::NO_CONTENT);
+    echo(&l.app, &l.conn, &attempt, &messages);
+    assert_eq!(ending(&carols.await.unwrap()).1["status"], "completed");
+    // Free now, but no longer in Alice's pool: hers stays queued.
+    nothing_sent(&mut l.conn).await;
+    assert_eq!(message(&l.app, &l.alice, &conv, &reply).await["status"], "queued");
+    let (_, end) = ending(&pooled.await.unwrap());
+    assert_eq!(
+        (&end["status"], &end["error"]),
+        (&json!("failed"), &json!("No client offering echo was free within 0 s."))
+    );
+    nothing_sent(&mut l.conn).await;
+}
+
+#[tokio::test]
+async fn a_borrower_gives_a_client_back_and_the_admin_can_revoke() {
+    let mut l = carol_lends_to_alice(test_app(&[]).await, true).await;
+    let r = l
+        .app
+        .post(
+            &format!("/api/clients/{}/loans", l.client),
+            Some(&l.carol),
+            json!({ "username": "bob" }),
+        )
+        .await;
+    // Bob doesn't exist yet.
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let bob = l.app.signup("bob").await;
+    let r = l
+        .app
+        .post(
+            &format!("/api/clients/{}/loans", l.client),
+            Some(&l.carol),
+            json!({ "username": "bob", "pool": false }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let bobs = r.json["grant_id"].as_str().unwrap().to_string();
+    assert_eq!(l.cards(&l.carol).await[0]["loans"].as_array().unwrap().len(), 2);
+
+    // Alice can't end Bob's loan, and Bob can't see hers.
+    assert_eq!(l.revoke(&l.alice, &bobs).await, StatusCode::NOT_FOUND);
+    assert_eq!(l.revoke(&bob, &l.grant).await, StatusCode::NOT_FOUND);
+
+    // Alice gives hers back with a reply still waiting for it.
+    let (_, carols) = start_send(&l.app, &l.carol, "carol's", target(&l.client)).await;
+    let (attempt, messages) = next_request(&mut l.conn).await;
+    let (conv, waiting) = start_send(&l.app, &l.alice, "waiting", target(&l.client)).await;
+    queue_of(&l.app, &leaf(&l.app, &l.alice, &conv).await).await;
+    assert_eq!(l.revoke(&l.alice, &l.grant).await, StatusCode::NO_CONTENT);
+    assert_eq!(ending(&waiting.await.unwrap()).1["error"], "You gave back carol-pc.");
+    echo(&l.app, &l.conn, &attempt, &messages);
+    assert_eq!(ending(&carols.await.unwrap()).1["status"], "completed");
+    assert!(l.cards(&l.alice).await.is_empty());
+    assert_eq!(
+        l.revoke(&l.alice, &l.grant).await,
+        StatusCode::NOT_FOUND,
+        "already ended"
+    );
+
+    // The admin revokes Bob's.
+    assert_eq!(l.revoke(&l.admin, &bobs).await, StatusCode::NO_CONTENT);
+    assert_eq!(l.cards(&l.carol).await[0]["loans"], json!([]));
+    assert!(l.cards(&bob).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_retry_aimed_at_a_client_no_longer_lent_says_so() {
+    let mut l = carol_lends_to_alice(test_app(&[]).await, true).await;
+    let (conv, reader) = start_send(&l.app, &l.alice, "break", target(&l.client)).await;
+    let reply = leaf(&l.app, &l.alice, &conv).await;
+    let (attempt, _) = next_request(&mut l.conn).await;
+    fail(&l.app, &l.conn, &attempt, "llama-server crashed", None);
+    assert_eq!(ending(&reader.await.unwrap()).1["status"], "failed");
+
+    assert_eq!(l.revoke(&l.carol, &l.grant).await, StatusCode::NO_CONTENT);
+    let retry = l
+        .app
+        .post(&format!("/api/messages/{reply}/retry"), Some(&l.alice), json!({}))
+        .await;
+    assert_eq!(retry.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        retry.error(),
+        "That client doesn't exist, or isn't lent to you any more."
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_lent_client_fails_the_borrowers_waiting_replies_and_ends_the_loan() {
+    let mut l = carol_lends_to_alice(test_app(&[]).await, true).await;
+    let (_, carols) = start_send(&l.app, &l.carol, "carol's", target(&l.client)).await;
+    let _ = next_request(&mut l.conn).await;
+    let (conv, waiting) = start_send(&l.app, &l.alice, "waiting", target(&l.client)).await;
+    queue_of(&l.app, &leaf(&l.app, &l.alice, &conv).await).await;
+
+    let r = l.app.delete(&format!("/api/clients/{}", l.client), &l.carol).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    for reader in [waiting, carols] {
+        let (_, end) = ending(&reader.await.unwrap());
+        assert_eq!(
+            (&end["status"], &end["error"]),
+            (&json!("failed"), &json!("That client was deleted."))
+        );
+    }
+    let grants: i64 = l
+        .app
+        .state
+        .db
+        .call(|c| Ok(c.query_row("SELECT COUNT(*) FROM client_grants", [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert_eq!(grants, 0);
+    assert!(l.cards(&l.alice).await.is_empty());
+}

@@ -15,6 +15,7 @@ import { MAX_FRIENDLY_NAME_LENGTH, type Client, type DashboardConfig, type Hardw
 import { MISSING, formatAvx512, formatCpu, formatDisk, formatGib, formatGpu, formatMemory } from "../../utils/format";
 import { latestSample, metricsGpuCount, type History } from "../../hooks/useClients";
 import ClientInference from "./ClientInference";
+import ClientSharing from "./ClientSharing";
 import ClientUsage from "./ClientUsage";
 import InlineTextEdit from "../common/InlineTextEdit";
 
@@ -205,15 +206,33 @@ interface Props {
   meId: string;
   onRename: (friendlyName: string) => Promise<void>;
   onDelete: () => void;
+  /** Refetches the client list (after a loan changes). */
+  refresh: () => Promise<void>;
 }
 
-export default function ClientCard({ client, history, config, meId, onRename, onDelete }: Props) {
+/** "alice", "alice and bob", "alice and 2 others". */
+function borrowerNames(client: Client): string {
+  const names = client.loans.map((loan) => loan.borrower.username);
+  if (names.length <= 2) return names.join(" and ");
+  return `${names[0]} and ${names.length - 1} others`;
+}
+
+/** The collapsed row's caption: who it belongs to, or who it's lent to. Null when there's nothing to say. */
+function caption(client: Client, mine: boolean): string | null {
+  if (client.access === "borrower") return `Lent by ${client.owner.username}`;
+  if (!mine) return `Owner: ${client.owner.username}`;
+  if (client.loans.length > 0) return `Lent to ${borrowerNames(client)}`;
+  // Everyone's own cards would all say "Owner: you".
+  return null;
+}
+
+export default function ClientCard({ client, history, config, meId, onRename, onDelete, refresh }: Props) {
   const [expanded, setExpanded] = useState(false);
   const detailsId = `client-${client.client_id}-details`;
   const gpuCount = metricsGpuCount(history, client.specs);
   const collapsedGpus = Math.min(gpuCount, config.collapsed_max_gpus);
   const mine = client.owner.user_id === meId;
-  const owner = `Owner: ${mine ? "you" : client.owner.username}`;
+  const subtitle = caption(client, mine);
 
   return (
     <Card
@@ -264,15 +283,15 @@ export default function ClientCard({ client, history, config, meId, onRename, on
                   {client.friendly_name}
                 </Typography>
               )}
-              {/* Collapsed, only when it says something: everyone's own cards would all say "you". */}
-              {!mine && (
+              {subtitle && (
                 <Typography
                   variant="caption"
                   color="text.secondary"
                   noWrap
                   component="div"
+                  title={subtitle}
                 >
-                  {owner}
+                  {subtitle}
                 </Typography>
               )}
             </Box>
@@ -350,6 +369,10 @@ export default function ClientCard({ client, history, config, meId, onRename, on
             clientName={client.friendly_name}
             config={config}
             specs={client.specs}
+          />
+          <ClientSharing
+            client={client}
+            refresh={refresh}
           />
           <Divider sx={{ my: 1.5 }} />
           <Stack spacing={0.5}>

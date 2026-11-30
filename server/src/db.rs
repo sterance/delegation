@@ -322,13 +322,25 @@ pub struct ClientListRow {
     pub client_version: Option<String>,
     pub specs_json: Option<String>,
     pub info_updated_at: Option<String>,
+    /// The loan of this client to the user it was listed for, if it's lent
+    /// to them.
+    pub grant: Option<GrantRef>,
+}
+
+/// A loan of a client to the user a [`ClientListRow`] was listed for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantRef {
+    pub id: String,
+    /// It also takes their pooled and Auto jobs.
+    pub pool: bool,
 }
 
 /// The columns `ClientListRow::from_row` reads, in order, from `clients c
-/// JOIN users u ON u.id = c.owner_user_id`.
+/// JOIN users u ON u.id = c.owner_user_id LEFT JOIN client_grants g` (the
+/// listing user's loan of the client, if any).
 pub const CLIENT_LIST_COLUMNS: &str = "c.client_id, c.owner_user_id, u.username, c.hostname,
     COALESCE(c.friendly_name, c.hostname), c.enrolled_at, c.last_seen_at, c.os, c.client_version,
-    c.specs_json, c.info_updated_at";
+    c.specs_json, c.info_updated_at, g.id, g.pool";
 
 impl ClientListRow {
     pub fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
@@ -344,6 +356,10 @@ impl ClientListRow {
             client_version: r.get(8)?,
             specs_json: r.get(9)?,
             info_updated_at: r.get(10)?,
+            grant: match r.get::<_, Option<String>>(11)? {
+                Some(id) => Some(GrantRef { id, pool: r.get(12)? }),
+                None => None,
+            },
         })
     }
 }

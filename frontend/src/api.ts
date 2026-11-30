@@ -25,7 +25,16 @@ import type {
 
 export type { FitLevel } from './types/chat'
 
-export type AccessKind = 'admin' | 'owner'
+export type AccessKind = 'admin' | 'owner' | 'borrower'
+
+/** A client lent to one user. */
+export interface Loan {
+  grant_id: string
+  borrower: { user_id: string; username: string }
+  /** It also takes the borrower's pooled ("any client") and Auto replies. */
+  pool: boolean
+  created_at: string
+}
 
 export interface Client {
   client_id: string
@@ -43,6 +52,12 @@ export interface Client {
   /** Decide what to offer from these, never from the user's role. */
   can_use: boolean
   can_manage: boolean
+  /** Only its owner can lend it (not the admin). */
+  can_lend: boolean
+  /** Who it's lent to. Only filled when `can_manage` (the owner and the admin), so borrowers never see each other. */
+  loans: Loan[]
+  /** The signed-in user's own loan of it, when `access` is 'borrower'. */
+  loan: { grant_id: string; pool: boolean } | null
   /** Jobs (chat replies) it's working on now, whoever started them; the card's blue dot blinks while above 0. */
   active_jobs: number
   /** Queued jobs waiting for this client in particular. They don't make the dot blink. */
@@ -613,6 +628,26 @@ export function renameClient(clientId: string, friendlyName: string): Promise<vo
 /** If the client is connected, the server drops it and the client forgets its identity. */
 export function deleteClient(clientId: string): Promise<void> {
   return request<void>('DELETE', `/api/clients/${encodeURIComponent(clientId)}`)
+}
+
+/** Lends a client to the user named exactly `username`. The server's error says why it can't (no such user, already lent…). */
+export function lendClient(clientId: string, username: string, pool: boolean): Promise<Loan> {
+  return request<Loan>('POST', `/api/clients/${encodeURIComponent(clientId)}/loans`, { username, pool })
+}
+
+/** Whether the loan also takes the borrower's pooled and Auto replies, from their next placement. */
+export function setLoanPool(clientId: string, grantId: string, pool: boolean): Promise<void> {
+  return request<void>('PATCH', `/api/clients/${encodeURIComponent(clientId)}/loans/${encodeURIComponent(grantId)}`, {
+    pool,
+  })
+}
+
+/**
+ * Revokes a loan (the owner or the admin) or gives it back (the borrower).
+ * Replies it's already writing for the borrower finish; ones waiting for it fail.
+ */
+export function endLoan(clientId: string, grantId: string): Promise<void> {
+  return request<void>('DELETE', `/api/clients/${encodeURIComponent(clientId)}/loans/${encodeURIComponent(grantId)}`)
 }
 
 /** Mints a new one-time pairing code, valid for `pairing_code_ttl_secs`. The client it enrolls is yours. */

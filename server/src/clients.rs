@@ -5,6 +5,7 @@
 use crate::access::{self, Check, ClientAccess, ClientAction};
 use crate::auth::CurrentUser;
 use crate::db::{self, EnrollOutcome};
+use crate::grants::{self, Loan, UserRef};
 use crate::http::{ApiError, ApiJson, ApiResult, ClientIp};
 use crate::live::Sample;
 use crate::{log, AppState};
@@ -17,6 +18,7 @@ use axum::{
 use protocol::{Backend, EnrollError, EnrollRequest, EnrollResponse, HardwareSpecs, ModelState, Progress};
 use rand::RngExt as _;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 /// Must match MAX_FRIENDLY_NAME_LENGTH in frontend/src/api.ts.
@@ -33,12 +35,6 @@ pub struct ClientsResponse {
 }
 
 #[derive(Serialize)]
-pub struct Owner {
-    user_id: String,
-    username: String,
-}
-
-#[derive(Serialize)]
 pub struct ClientListEntry {
     client_id: String,
     hostname: String,
@@ -47,11 +43,17 @@ pub struct ClientListEntry {
     enrolled_at: String,
     last_seen_at: Option<String>,
     connected: bool,
-    owner: Owner,
+    owner: UserRef,
     access: ClientAccess,
     /// The dashboard decides what to offer from these, never from the role.
     can_use: bool,
     can_manage: bool,
+    can_lend: bool,
+    /// Who it's lent to. Only for those who can manage it (the owner and the
+    /// admin), so borrowers never see each other.
+    loans: Vec<Loan>,
+    /// The viewer's own loan of it, when they're a borrower.
+    loan: Option<BorrowedLoan>,
     /// Jobs (chat replies) it's working on now, from the moment one is sent
     /// to it until it ends, whoever started them. Drives the card's blinking
     /// blue dot.
@@ -91,6 +93,12 @@ pub struct ActivePull {
     progress: Option<Progress>,
 }
 
+#[derive(Serialize)]
+pub struct BorrowedLoan {
+    grant_id: String,
+    pool: bool,
+}
+
 #[derive(Deserialize)]
 pub struct ClientsQuery {
     since: Option<u64>,
@@ -104,7 +112,23 @@ pub async fn list_clients(
     Query(query): Query<ClientsQuery>,
 ) -> ApiResult<Json<ClientsResponse>> {
     let viewer = user.clone();
-    let rows = state.db.call(move |c| access::visible_clients(c, &viewer)).await?;
+    let (rows, loans) = state
+        .db
+        .call(move |c| {
+            let rows = access::visible_clients(c, &viewer)?;
+            let managed: Vec<&str> = rows
+                .iter()
+                .filter(|r| access::client_access(&viewer, r).is_some_and(|a| access::allows(a, ClientAction::Manage)))
+                .map(|r| r.client_id.as_str())
+                .collect();
+            let loans = grants::loans_on(c, &managed)?;
+            Ok((rows, loans))
+        })
+        .await?;
+    let mut loans_by_client: HashMap<String, Vec<Loan>> = HashMap::new();
+    for loan in loans {
+        loans_by_client.entry(loan.client_id.clone()).or_default().push(loan);
+    }
     let since = query.since.unwrap_or(0);
     let mut snapshot = state.live.snapshot(since);
     let active_jobs = state.replies.active_jobs();
@@ -149,13 +173,23 @@ pub async fn list_clients(
                 connected: samples.is_some(),
                 samples: samples.unwrap_or_default(),
                 last_seen_at: snapshot.last_seen.remove(&r.client_id).or(r.last_seen_at),
-                owner: Owner {
+                owner: UserRef {
                     user_id: r.owner_user_id,
                     username: r.owner_username,
                 },
                 access,
                 can_use: access::allows(access, ClientAction::Use),
                 can_manage: access::allows(access, ClientAction::Manage),
+                can_lend: access::allows(access, ClientAction::Lend),
+                // Only filled for clients the viewer can manage.
+                loans: loans_by_client.remove(&r.client_id).unwrap_or_default(),
+                loan: match (access, r.grant) {
+                    (ClientAccess::Borrower { .. }, Some(grant)) => Some(BorrowedLoan {
+                        grant_id: grant.id,
+                        pool: grant.pool,
+                    }),
+                    _ => None,
+                },
                 active_jobs: active_jobs.get(&r.client_id).copied().unwrap_or(0),
                 queued_for: queued_for.get(&r.client_id).copied().unwrap_or(0),
                 client_id: r.client_id,

@@ -129,7 +129,32 @@ pub const MIGRATIONS: &[Migration] = &[
         rebuilds_tables: false,
         apply: |tx| sql(tx, V5_CLIENT_MODELS),
     },
+    Migration {
+        version: 6,
+        name: "client_grants",
+        // Only adds a table: the version-5 build still runs against it (loans
+        // just stop having any effect until the newer build is back).
+        min_compatible: 4,
+        rebuilds_tables: false,
+        apply: |tx| sql(tx, V6_CLIENT_GRANTS),
+    },
 ];
+
+/// Version 6: lending a client to another user.
+const V6_CLIENT_GRANTS: &str = r#"
+        -- A client lent by its owner to another user. One row per (client, borrower).
+        -- Revoking a loan deletes its row; the log keeps the history.
+        CREATE TABLE client_grants (
+          id                TEXT PRIMARY KEY,   -- UUID
+          client_id         TEXT NOT NULL REFERENCES clients(client_id) ON DELETE CASCADE,
+          borrower_user_id  TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          -- 1: it also takes the borrower's pooled and Auto replies. 0: only replies sent straight to it.
+          pool              INTEGER NOT NULL DEFAULT 1 CHECK (pool IN (0, 1)),
+          created_at        TEXT NOT NULL,
+          UNIQUE (client_id, borrower_user_id)
+        );
+        CREATE INDEX client_grants_by_borrower ON client_grants(borrower_user_id);
+        "#;
 
 /// Version 5: models come from the Hugging Face Hub, per client.
 /// `client_models` records where each installed model came from;
@@ -1047,7 +1072,7 @@ mod tests {
         let conn = open_with(&path, &MIGRATIONS[..4], 3).unwrap();
         fill_v1(&conn);
         drop(conn);
-        let conn = open_with(&path, MIGRATIONS, 3).unwrap();
+        let conn = open_with(&path, &MIGRATIONS[..5], 3).unwrap();
         assert_eq!(version(&conn), 5);
         conn.execute_batch(
             "INSERT INTO client_models (client_id, model_id, display_name, size_bytes, installed_by, installed_at)
@@ -1068,6 +1093,51 @@ mod tests {
         assert_eq!(MIGRATIONS[4].min_compatible, MIGRATIONS[3].min_compatible);
         drop(conn);
         assert!(open_with(&path, &MIGRATIONS[..4], 3).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_6_adds_client_grants_and_a_version_5_build_still_runs() {
+        let dir = temp_dir("client-grants");
+        let path = dir.join("delegation.db").to_string_lossy().into_owned();
+        let conn = open_with(&path, &MIGRATIONS[..5], 3).unwrap();
+        fill_v1(&conn);
+        drop(conn);
+        let conn = open_with(&path, &MIGRATIONS[..6], 3).unwrap();
+        assert_eq!(version(&conn), 6);
+        assert!(has_table(&conn, "client_grants"));
+        conn.execute(
+            "INSERT INTO client_grants (id, client_id, borrower_user_id, created_at) VALUES ('g1', 'c1', 'u2', 't')",
+            [],
+        )
+        .unwrap();
+        let pool: bool = conn
+            .query_row("SELECT pool FROM client_grants WHERE id = 'g1'", [], |r| r.get(0))
+            .unwrap();
+        assert!(pool, "pooling is on unless asked otherwise");
+        // One loan per (client, borrower).
+        let again = conn.execute(
+            "INSERT INTO client_grants (id, client_id, borrower_user_id, created_at) VALUES ('g2', 'c1', 'u2', 't')",
+            [],
+        );
+        assert!(
+            matches!(&again, Err(rusqlite::Error::SqliteFailure(e, _)) if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE),
+            "{again:?}"
+        );
+        assert!(conn
+            .execute(
+                "INSERT INTO client_grants (id, client_id, borrower_user_id, pool, created_at)
+                 VALUES ('g3', 'c1', 'u1', 2, 't')",
+                [],
+            )
+            .is_err());
+        // Deleting the borrower (or the client) ends the loan.
+        conn.execute("DELETE FROM users WHERE id = 'u2'", []).unwrap();
+        assert_eq!(count(&conn, "client_grants"), 0);
+        // Additive: the previous build still opens it.
+        assert_eq!(MIGRATIONS[5].min_compatible, MIGRATIONS[4].min_compatible);
+        drop(conn);
+        assert!(open_with(&path, &MIGRATIONS[..5], 3).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -58,6 +58,7 @@ export default function ClientList({ clients, history, config, refresh, meId }: 
                 setToDelete(client)
                 setDeleteOpen(true)
               }}
+              refresh={refresh}
             />
           ))}
         </Stack>
