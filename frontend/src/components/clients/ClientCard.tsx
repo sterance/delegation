@@ -14,7 +14,7 @@ import Typography from "@mui/material/Typography";
 import { MAX_FRIENDLY_NAME_LENGTH, type Client, type DashboardConfig, type HardwareSpecs } from "../../api";
 import { MISSING, formatAvx512, formatCpu, formatDisk, formatGib, formatGpu, formatMemory } from "../../utils/format";
 import { latestSample, metricsGpuCount, type History } from "../../hooks/useClients";
-import ClientModels from "./ClientModels";
+import ClientInference from "./ClientInference";
 import ClientUsage from "./ClientUsage";
 import InlineTextEdit from "../common/InlineTextEdit";
 
@@ -345,7 +345,7 @@ export default function ClientCard({ client, history, config, meId, onRename, on
             />
           </Stack>
           <Divider sx={{ my: 1.5 }} />
-          <ClientModels
+          <ClientInference
             clientId={client.client_id}
             clientName={client.friendly_name}
             config={config}
