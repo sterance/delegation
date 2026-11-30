@@ -9,6 +9,7 @@
 import type {
   Backend,
   ChatMessage,
+  FitLevel,
   ChatModels,
   PriorityItem,
   TargetKind,
@@ -21,6 +22,8 @@ import type {
   SendRequest,
   Target,
 } from './types/chat'
+
+export type { FitLevel } from './types/chat'
 
 export type AccessKind = 'admin' | 'owner'
 
@@ -137,55 +140,142 @@ export interface ModelCommand {
   finished_at: string | null
 }
 
+/** Where an installed model came from, when the server knows. */
+export interface ModelSource {
+  /** "owner/name" on Hugging Face. */
+  repo: string
+  file: string | null
+  /** The commit it was pinned to; null for test models (installed from `main`). */
+  revision: string | null
+}
+
+/** A model on the card: the client's report, plus where it came from. */
+export interface ClientModel extends LocalModel {
+  /** Missing from older servers; null when the origin isn't known. */
+  source?: ModelSource | null
+}
+
 /** `GET /api/clients/:id/models`. */
 export interface ClientModels {
   client_id: string
   connected: boolean
   can_manage: boolean
   /** Empty until the client has reported, and while it's disconnected. */
-  models: LocalModel[]
+  models: ClientModel[]
   storage: { models_bytes: number; free_bytes: number } | null
   runtimes: RuntimeInfo[]
   /** Recent and running commands, newest first; finished ones go after an hour. */
   commands: ModelCommand[]
 }
 
-export interface CatalogEntry {
-  id: string
-  display_name: string
-  backend: Backend
-  size_bytes: number
-  context_length: number | null
-  meta: ModelMeta
-  /** The oldest llama.cpp release (e.g. "b12110") that can run it. */
-  min_runtime_version: string | null
-  /** Where it lives on the Hugging Face Hub, if known. */
-  hf: HfRef | null
+// ---- Hugging Face: mirrors server/src/hub/api.rs and server/src/models/fit.rs ----
+
+/** Whether a model fits on a client (see `fitLabel` in utils/format.ts). */
+export interface Fit {
+  level: FitLevel
+  need_bytes: number
+  weights_bytes: number
+  kv_bytes: number
+  overhead_bytes: number
+  /** Per slot. */
+  context: number
+  slots: number
+  gpu_total_bytes: number
+  gpu_margin_bytes: number
+  gpu_budget_bytes: number
+  ram_budget_bytes: number | null
+  /** Partial: roughly how much goes on the GPU, 0 to 1. */
+  gpu_share: number | null
+  /** The KV cache was estimated without the model's shape. */
+  rough: boolean
+  disk_short_by_bytes: number | null
 }
 
-export interface HfRef {
-  /** "owner/name". */
+export type HubSort = 'downloads' | 'trending' | 'likes' | 'updated' | 'created'
+export type HubSizeBucket = 'lt3' | '3-9' | '9-20' | '20-40' | 'gt40'
+export type HubFitFilter = 'any' | 'gpu' | 'runs'
+
+export interface HubSearchParams {
+  q: string
+  sort: HubSort
+  sizes: HubSizeBucket[]
+  trustedOnly: boolean
+  fit: HubFitFilter
+  clientId: string
+  cursor?: string | null
+}
+
+export interface HubRepo {
   repo: string
+  author: string
+  parameter_count: number | null
+  parameters: string | null
+  architecture: string | null
+  context_length: number | null
+  downloads: number
+  likes: number
+  last_modified: string | null
+  created_at: string | null
+  license: string | null
+  trusted: boolean
+  /** Ids from this repo the client has. */
+  installed_here: string[]
+  /** For a Q4_K_M file; null when the client isn't connected or the size isn't known. */
+  estimated_fit: { level: FitLevel; assumes: string; need_bytes: number; rough: boolean } | null
+}
+
+export interface HubSearchPage {
+  results: HubRepo[]
+  next_cursor: string | null
+  /** Repos looked at upstream, and how many passed the filters. */
+  scanned: number
+  shown: number
+}
+
+export interface HubFile {
+  model_id: string
   file: string
-  /** A commit SHA; absent means `main`. */
-  revision?: string
+  display_name: string
+  size_bytes: number
+  quantization: string | null
+  bits_per_weight: number | null
+  /** Other clients you can pool that already have it. */
+  on_other_clients: number
+  recommended: boolean
+  fit: Fit | null
+  /** Why it can't be installed here (not enough disk), if it can't. */
+  blocked: string | null
 }
 
-/** "b12110" -> 12110; null if it isn't a llama.cpp version. */
-export function llamaCppBuild(version: string | null | undefined): number | null {
-  const m = /^b(\d{1,9})$/.exec(version ?? '')
-  return m ? Number(m[1]) : null
+export interface HubRepoFiles {
+  repo: string
+  /** The commit the files were listed at; an install sends it back. */
+  revision: string
+  parameters: string | null
+  architecture: string | null
+  native_context: number | null
+  /** What a file would be installed with. */
+  context: number
+  license: string | null
+  /** The GGUF header was read: KV cache sizes are exact. */
+  arch_known: boolean
+  files: HubFile[]
+  skipped: { file: string; reason: string }[]
 }
 
-/** Why `entry` can't be installed on a client with these runtimes, or null if it can. */
-export function runtimeTooOld(entry: CatalogEntry, runtimes: RuntimeInfo[]): string | null {
-  const need = llamaCppBuild(entry.min_runtime_version)
-  if (need === null) return null
-  const builds = runtimes.map((r) => llamaCppBuild(r.version)).filter((b): b is number => b !== null)
-  if (builds.length === 0) return null
-  const have = Math.max(...builds)
-  return have < need ? `Needs llama.cpp ${entry.min_runtime_version} or newer; this client has b${have}` : null
+/** One of the server's two fixed test models. */
+export interface TestModel {
+  model_id: string
+  display_name: string
+  repo: string
+  parameters: string | null
+  quantization: string | null
+  size_bytes: number
+  fit: Fit | null
+  blocked: string | null
 }
+
+export type InstallRequest = { repo: string; file: string; revision?: string } | { test_model: string }
 
 export function isCommandActive(state: CommandState): boolean {
   return state === 'sent' || state === 'accepted' || state === 'in_progress'
@@ -249,6 +339,10 @@ export interface DashboardConfig {
   metrics_history_samples: number
   tick_interval_ms: number
   pairing_code_ttl_secs: number
+  /** INFERENCE_TEST_MODELS: the Install dialog offers the two test models. */
+  test_models_enabled: boolean
+  /** HF_TRUSTED_AUTHORS: the "Well-known publishers" filter's accounts. */
+  hf_trusted_authors: string[]
 }
 
 /** Used if `/api/dashboard-config` can't be loaded. Matches the server's compiled defaults. */
@@ -267,6 +361,8 @@ export const DEFAULT_DASHBOARD_CONFIG: DashboardConfig = {
   metrics_history_samples: 60,
   tick_interval_ms: 1000,
   pairing_code_ttl_secs: 600,
+  test_models_enabled: true,
+  hf_trusted_authors: [],
 }
 
 // Hand-written mirror of `HardwareSpecs` in protocol/src/hardware.rs; keep
@@ -380,11 +476,14 @@ export interface ResetLink {
 
 export class ApiError extends Error {
   readonly status: number
+  /** From a 503's body: when the server will try its upstream again. */
+  readonly retryAfterSecs: number | null
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, retryAfterSecs: number | null = null) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.retryAfterSecs = retryAfterSecs
   }
 }
 
@@ -397,15 +496,21 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
 
 /** The server's `{ error }` message, or a generic one. */
 async function failure(res: Response, method: string, path: string): Promise<ApiError> {
-  const body = (await res.json().catch(() => null)) as { error?: string } | null
+  const body = (await res.json().catch(() => null)) as { error?: string; retry_after_secs?: number } | null
   if (res.status === 401 && !path.startsWith('/api/auth/')) unauthorized?.()
-  return new ApiError(res.status, body?.error ?? `${method} ${path} failed: ${res.status} ${res.statusText}`)
+  return new ApiError(
+    res.status,
+    body?.error ?? `${method} ${path} failed: ${res.status} ${res.statusText}`,
+    typeof body?.retry_after_secs === 'number' ? body.retry_after_secs : null,
+  )
 }
 
 type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
 
-async function request<T>(method: Method, path: string, body?: unknown): Promise<T> {
+/** `signal` aborts the request (a newer search replacing an older one, say). */
+async function request<T>(method: Method, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(path, {
+    signal,
     method,
     headers: {
       Accept: 'application/json',
@@ -523,20 +628,47 @@ export function getPairingCodeStatus(code: string): Promise<PairingCodeStatus> {
 
 // ---- models on clients ----
 
-/** What can be installed. */
-export function listCatalog(): Promise<CatalogEntry[]> {
-  return request<CatalogEntry[]>('GET', '/api/models/catalog')
-}
-
 export function getClientModels(clientId: string): Promise<ClientModels> {
   return request<ClientModels>('GET', `/api/clients/${encodeURIComponent(clientId)}/models`)
 }
 
-/** Sends a pull of a catalog entry. Rejects with a 409 if the client is offline. */
-export function installModel(clientId: string, catalogId: string): Promise<ModelCommand> {
-  return request<ModelCommand>('POST', `/api/clients/${encodeURIComponent(clientId)}/models`, {
-    catalog_id: catalogId,
+/**
+ * Sends a pull of a Hugging Face file (at the revision the dialog listed) or
+ * a test model. The server looks up the URL, SHA-256 and size itself.
+ * Rejects with a 409 if the client is offline or already has it.
+ */
+export function installModel(clientId: string, what: InstallRequest): Promise<ModelCommand> {
+  return request<ModelCommand>('POST', `/api/clients/${encodeURIComponent(clientId)}/models`, what)
+}
+
+/** The two test models, or [] when the server has them off. */
+export function listTestModels(clientId: string, signal?: AbortSignal): Promise<TestModel[]> {
+  return request<TestModel[]>('GET', `/api/test-models?client=${encodeURIComponent(clientId)}`, undefined, signal)
+}
+
+/** One page of GGUF repositories on Hugging Face, filtered for a client. */
+export function searchHub(params: HubSearchParams, signal?: AbortSignal): Promise<HubSearchPage> {
+  const query = new URLSearchParams({
+    q: params.q,
+    sort: params.sort,
+    publishers: params.trustedOnly ? 'trusted' : 'all',
+    fit: params.fit,
+    client: params.clientId,
   })
+  if (params.sizes.length > 0) query.set('size', params.sizes.join(','))
+  if (params.cursor) query.set('cursor', params.cursor)
+  return request<HubSearchPage>('GET', `/api/hub/models?${query.toString()}`, undefined, signal)
+}
+
+/** A repository's files, described for a client. */
+export function getHubRepoFiles(repo: string, clientId: string, signal?: AbortSignal): Promise<HubRepoFiles> {
+  const [owner, name] = repo.split('/')
+  return request<HubRepoFiles>(
+    'GET',
+    `/api/hub/models/${encodeURIComponent(owner ?? '')}/${encodeURIComponent(name ?? '')}/files?client=${encodeURIComponent(clientId)}`,
+    undefined,
+    signal,
+  )
 }
 
 export function deleteModel(clientId: string, modelId: string): Promise<ModelCommand> {

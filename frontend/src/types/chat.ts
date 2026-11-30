@@ -185,6 +185,9 @@ export type Backend = 'llama_cpp' | 'echo'
 export type ModelState = 'downloading' | 'available' | 'loading' | 'loaded' | 'failed'
 
 /** One model in the user's Auto priority list (`GET /api/me/model-priority`). */
+/** How well a model fits on a client: on the GPU, partly, CPU only, probably too big, or not known. */
+export type FitLevel = 'gpu' | 'partial' | 'cpu' | 'too_big' | 'unknown'
+
 export interface PriorityItem {
   model: string
   model_name: string
@@ -194,6 +197,8 @@ export interface PriorityItem {
   offered: boolean
   /** One of those clients could take it right now. */
   free: boolean
+  /** The best fit among connected clients in the pool that have it. Missing from older servers. */
+  best_fit?: FitLevel | null
 }
 
 /** "Any client" for one model: an entry of `models` in `GET /api/chat/models`. */

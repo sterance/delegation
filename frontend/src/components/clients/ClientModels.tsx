@@ -5,33 +5,33 @@ import Box from '@mui/material/Box'
 import Button from '@mui/material/Button'
 import IconButton from '@mui/material/IconButton'
 import LinearProgress from '@mui/material/LinearProgress'
-import ListItemText from '@mui/material/ListItemText'
+import Link from '@mui/material/Link'
 import Menu from '@mui/material/Menu'
 import MenuItem from '@mui/material/MenuItem'
 import Stack from '@mui/material/Stack'
 import Tooltip from '@mui/material/Tooltip'
 import Typography from '@mui/material/Typography'
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import {
   cancelModelCommand,
   configureModel,
   deleteModel,
   errorMessage,
-  installModel,
   isCommandActive,
-  listCatalog,
-  runtimeTooOld,
-  type CatalogEntry,
+  type ClientModel,
   type ClientModels as Detail,
   type GpuLayers,
-  type LocalModel,
+  type HardwareSpecs,
   type ModelCommand,
+  type ModelMeta,
   type ModelSettings,
+  type ModelSource,
   type Progress,
 } from '../../api'
 import type { ModelState, RunInfo } from '../../types/chat'
-import { formatBytes, formatCatalogDetails } from '../../utils/format'
+import { formatBytes, formatModelDetails } from '../../utils/format'
 import ConfirmationModal from '../common/ConfirmationModal'
+import InstallModelDialog from '../models/InstallModelDialog'
 import TextPromptModal from '../common/TextPromptModal'
 import { percent, variantLabel } from './runtime'
 
@@ -91,12 +91,15 @@ interface Row {
   /** Missing from older clients. */
   settings: ModelSettings | null
   run: RunInfo | null
+  meta: ModelMeta | null
+  /** Where it came from, when the server knows. */
+  source: ModelSource | null
 }
 
 function rows(detail: Detail): Row[] {
   const pulls = detail.commands.filter((c) => c.kind === 'pull' && isCommandActive(c.state))
   const pullFor = (id: string) => pulls.find((c) => c.model_id === id) ?? null
-  const list: Row[] = detail.models.map((m: LocalModel) => ({
+  const list: Row[] = detail.models.map((m: ClientModel) => ({
     id: m.id,
     name: m.display_name,
     state: m.state,
@@ -106,6 +109,8 @@ function rows(detail: Detail): Row[] {
     pull: pullFor(m.id),
     settings: m.settings ?? null,
     run: m.run ?? null,
+    meta: m.meta,
+    source: m.source ?? null,
   }))
   // Sent, but not in the client's inventory yet.
   for (const p of pulls) {
@@ -120,6 +125,8 @@ function rows(detail: Detail): Row[] {
         pull: p,
         settings: null,
         run: null,
+        meta: null,
+        source: null,
       })
     }
   }
@@ -137,16 +144,28 @@ interface Props {
   clientName: string
   detail: Detail
   refresh: () => Promise<void>
+  /** The card's hardware report, for the Install dialog's fit labels. */
+  specs: HardwareSpecs | null
+  testModelsEnabled: boolean
+  trustedAuthors: string[]
 }
 
 /**
- * The expanded card's Models section: what's installed, what's downloading,
- * and installing more. Which engine they run on is the client's, in ClientEngine.
+ * The expanded card's Models section: this client's models, what's
+ * downloading, and *Install*, which browses Hugging Face. Which engine they
+ * run on is the client's, in ClientEngine.
  */
-export default function ClientModels({ clientId, clientName, detail, refresh }: Props) {
+export default function ClientModels({
+  clientId,
+  clientName,
+  detail,
+  refresh,
+  specs,
+  testModelsEnabled,
+  trustedAuthors,
+}: Props) {
   const [actionError, setActionError] = useState<string | null>(null)
-  const [catalog, setCatalog] = useState<CatalogEntry[]>([])
-  const [menu, setMenu] = useState<HTMLElement | null>(null)
+  const [installOpen, setInstallOpen] = useState(false)
   const [toDelete, setToDelete] = useState<Row | null>(null)
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [dismissed, setDismissed] = useState<string | null>(null)
@@ -154,10 +173,6 @@ export default function ClientModels({ clientId, clientName, detail, refresh }: 
   const [settingsMenu, setSettingsMenu] = useState<{ anchor: HTMLElement; row: Row } | null>(null)
 
   const canManage = detail.can_manage
-  useEffect(() => {
-    if (!canManage) return
-    listCatalog().then(setCatalog, (err: unknown) => console.error(`Couldn't load the catalog: ${errorMessage(err)}`))
-  }, [canManage])
 
   const act = async (action: () => Promise<unknown>) => {
     setActionError(null)
@@ -170,8 +185,6 @@ export default function ClientModels({ clientId, clientName, detail, refresh }: 
   }
 
   const list = rows(detail)
-  const installed = new Set(list.filter((r) => r.state !== 'failed').map((r) => r.id))
-  const llama = detail.runtimes.filter((r) => r.backend === 'llama_cpp')
   const configure = (row: Row, gpu_layers: GpuLayers) =>
     act(() => configureModel(clientId, row.id, { context_length: row.settings?.context_length ?? null, gpu_layers }))
   // The newest model command, if it failed: why an install didn't happen, e.g. "offline".
@@ -191,38 +204,15 @@ export default function ClientModels({ clientId, clientName, detail, refresh }: 
       <Stack direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between' }}>
         <Typography variant="subtitle2">Models</Typography>
         {canManage && (
-          <>
-            <Button
-              size="small"
-              startIcon={<DownloadIcon />}
-              disabled={!detail.connected || catalog.length === 0}
-              onClick={(e) => setMenu(e.currentTarget)}
-              aria-haspopup="menu"
-            >
-              Install
-            </Button>
-            <Menu anchorEl={menu} open={menu !== null} onClose={() => setMenu(null)}>
-              {catalog.map((entry) => {
-                const tooOld = runtimeTooOld(entry, llama)
-                return (
-                  <MenuItem
-                    key={entry.id}
-                    disabled={installed.has(entry.id) || tooOld !== null}
-                    onClick={() => {
-                      setMenu(null)
-                      void act(() => installModel(clientId, entry.id))
-                    }}
-                  >
-                    {/* The secondary line will also carry the fit label ("fits in VRAM", …). */}
-                    <ListItemText
-                      primary={entry.display_name}
-                      secondary={installed.has(entry.id) ? 'Installed' : (tooOld ?? formatCatalogDetails(entry))}
-                    />
-                  </MenuItem>
-                )
-              })}
-            </Menu>
-          </>
+          <Button
+            size="small"
+            startIcon={<DownloadIcon />}
+            disabled={!detail.connected}
+            onClick={() => setInstallOpen(true)}
+            aria-haspopup="dialog"
+          >
+            Install
+          </Button>
         )}
       </Stack>
 
@@ -232,9 +222,16 @@ export default function ClientModels({ clientId, clientName, detail, refresh }: 
         </Typography>
       )}
       {detail.connected && list.length === 0 && (
-        <Typography variant="body2" color="text.secondary">
-          No models yet.
-        </Typography>
+        <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+          <Typography variant="body2" color="text.secondary">
+            No models on this client yet. Install one from Hugging Face
+          </Typography>
+          {canManage && (
+            <Button size="small" startIcon={<DownloadIcon />} onClick={() => setInstallOpen(true)}>
+              Install
+            </Button>
+          )}
+        </Stack>
       )}
 
       {list.map((row) => (
@@ -273,6 +270,22 @@ export default function ClientModels({ clientId, clientName, detail, refresh }: 
               </Tooltip>
             )}
           </Stack>
+          {!row.builtIn && (row.meta || row.source) && (
+            <Typography variant="caption" color="text.secondary" component="div" sx={{ overflowWrap: 'anywhere' }}>
+              {row.meta ? formatModelDetails(row.meta, row.size) : null}
+              {row.meta && row.source ? ' · ' : null}
+              {row.source && (
+                <Link
+                  href={`https://huggingface.co/${row.source.repo}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  color="inherit"
+                >
+                  {row.source.repo}
+                </Link>
+              )}
+            </Typography>
+          )}
           {row.state === 'downloading' && (
             <Stack direction="row" spacing={1} sx={{ alignItems: 'center', mt: 0.5 }}>
               <Box sx={{ flex: 1 }}>
@@ -400,6 +413,20 @@ export default function ClientModels({ clientId, clientName, detail, refresh }: 
         }}
         onClose={() => setLayersFor(null)}
       />
+
+      {installOpen && (
+        <InstallModelDialog
+          open={installOpen}
+          onClose={() => setInstallOpen(false)}
+          clientId={clientId}
+          clientName={clientName}
+          detail={detail}
+          refresh={refresh}
+          specs={specs}
+          testModelsEnabled={testModelsEnabled}
+          trustedAuthors={trustedAuthors}
+        />
+      )}
 
       <ConfirmationModal
         open={deleteOpen}

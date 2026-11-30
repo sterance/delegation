@@ -29,14 +29,25 @@ the client, through the server, to the browser.
 - Owners can rename or delete their clients. The admin sees everyone's.
 
 **Models**
-- A client card's *Models* section installs, cancels and deletes models.
-  It shows download progress, disk use and the llama.cpp runtime's state.
-- Models come from a server-side catalog: two built-in test models,
-  Qwen2.5 0.5B and 7B Instruct (Q4_K_M), from `server/catalog/builtin.json`
-  (compiled in), plus any in the JSON file at `MODEL_CATALOG_PATH`, until
-  the Hugging Face catalog replaces them. Browsers only ever send a catalog id: the URL and
-  SHA-256 never come from the browser. An entry can name the oldest
-  llama.cpp that runs it; older clients aren't offered it.
+- A client card's *Models* section lists that client's models, and
+  cancels and deletes them. It shows download progress, disk use and the
+  llama.cpp runtime's state, and links each model to its Hugging Face repo.
+- Models are installed per client from the Hugging Face Hub: *Install*
+  opens a browser of GGUF repositories with search, sorting, size and
+  publisher filters, and each repository's files. The server keeps no list
+  of installable models: a model exists in Delegation because it's on a
+  client.
+- The trust boundary: browsers send only a repository and a file name. The
+  server pins the repository's commit and takes the file's SHA-256 and
+  size from the Hub, and the client checks both when it downloads.
+- Two fixed test models, Qwen2.5 0.5B and 7B Instruct (Q4_K_M), from
+  `server/test-models.json`, are offered at the top of the Install dialog
+  and install without a Hub lookup. `INFERENCE_TEST_MODELS=false` hides
+  them (copies already on clients stay).
+- Every file gets a fit label for the client it would go on (fits on the
+  GPU, partly on the GPU, CPU only, or too big), estimated from its size,
+  the model's shape (read from the GGUF header) and the client's memory,
+  and the dialog recommends one.
 - Clients download over HTTPS only, resume interrupted downloads, and check
   each file's size and SHA-256. A download is refused if it would leave the
   disk without the reserve set in `config.env`.
@@ -76,7 +87,10 @@ the client, through the server, to the browser.
   restart doesn't lose it.
 - A reply goes to one client, to any client in your pool with the model,
   or to Auto: the most capable model on your priority list that a free
-  client offers.
+  client offers. The list is what's installed in your pool, largest models
+  first by default.
+- Placement prefers clients a model fits on: a cold GPU before a warm CPU,
+  and for Auto, a smaller model on a GPU before a bigger one on a CPU.
 - If its client disconnects, goes quiet or is lost to a restart, the job
   is re-queued and runs again, up to `JOB_MAX_ATTEMPTS` times.
 - The dashboard's Jobs page shows active and recent jobs and their
@@ -265,8 +279,8 @@ What it downloads, when its server asks it to install a model:
 - **llama.cpp**, from the official release on github.com: the build for
   its hardware (for CUDA, about 0.6 to 0.8 GB with the CUDA runtime). The
   version and SHA-256s are fixed in the client.
-- **model files**, from the URLs in the server's catalog. The default test
-  model comes from huggingface.co.
+- **model files**, from huggingface.co (the server sends each URL, pinned
+  to a commit, with the file's SHA-256 and size).
 
 Those hosts see an ordinary download request from the client's IP address.
 Their own privacy policies apply ([GitHub](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement),

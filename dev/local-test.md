@@ -10,7 +10,10 @@ cd frontend && npm install && npm run dev # dashboard with hot reload at http://
 http://127.0.0.1:7070/ # the built dashboard exactly as production serves it, from the Rust binary (rebuilt by dev/dev.sh up)
 
 # Models (llama.cpp)
-# Expand a client card, Models > Install. The first install also fetches llama.cpp (pinned
+# Expand a client card, Models > Install: the dialog browses Hugging Face, so the dev server
+# needs outbound access to huggingface.co (the two test models at the top install without a
+# Hub lookup, but the client still downloads them from huggingface.co). The first install
+# also fetches llama.cpp (pinned
 # in client/src/inference/runtime.rs, checked by SHA-256) into the client's data dir:
 #   Linux   $XDG_DATA_HOME/delegation-client, else ~/.local/share/delegation-client
 #           (dev.sh native: dev/.native-home/.local/share/delegation-client)

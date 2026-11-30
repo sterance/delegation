@@ -71,9 +71,10 @@ A job is aimed at a target, chosen when it's sent:
   queue entry pinned to that client. It only ever runs there, and waits for
   it if it's busy or disconnected.
 - **`{ "kind": "pool", "model" }`**: pooled, "any client". The job runs on
-  the next free client in its owner's pool that offers the model. Model ids
-  are catalog ids, so the same model has the same id on every client, which
-  is what makes this meaningful.
+  the next free client in its owner's pool that offers the model. A Hub
+  file's model id is derived from its repo and file name
+  (`models::ids::model_id_for`), so the same model has the same id on every
+  client, which is what makes this meaningful.
 - **`{ "kind": "auto" }`**: Auto. The job runs on the most capable model in
   its owner's **priority list** that a free client in their pool offers
   (see "Auto" below). The browser sends no list: it's read from the
@@ -114,32 +115,47 @@ per-conversation reply limits count queued replies as they always did.
 ### The priority list
 
 Each user has an Auto priority list (`user_model_priority`,
-`src/models/priority.rs`): every catalog entry, plus `echo` while
-`INFERENCE_ECHO_MODEL` is on, most capable first, each switched on or off.
-It includes models none of the user's clients has right now, so the order
-survives a client going offline. A model the user has never ordered (a new
-catalog entry) is slotted in at its default position, switched on.
+`src/models/priority.rs`): **what's installed in their pool**, most capable
+first, each switched on or off. That's every model with a `client_models`
+row on a client they can Pool, offline clients included, so the order
+survives a client going offline; plus `echo` while `INFERENCE_ECHO_MODEL` is
+on. A model the user has never ordered (one just installed) is slotted in at
+its default position, switched on. Each model is named after its most
+recently installed row.
 
-Until the Hugging Face catalog replaces them, the defaults come from one
-function, `models::priority::default_priority`:
+Rows for models that are no longer on any of the user's clients are **kept
+but hidden** (a `PUT` keeps them too, at their old positions): if the model
+comes back, so does its place and its switch.
 
-1. parameter count, largest first (`ModelMeta.parameters`: "7B", "0.5B",
-   "135M", "8x7B");
-2. then quantization bits, most first, so Q8 before Q4
-   (`ModelMeta.quantization`: "Q8_0", "Q4_K_M", "IQ3_XS", "F16");
-3. then catalog order.
+The two test models are installed models like any other. Turning
+`INFERENCE_TEST_MODELS` off only stops new installs: copies already on
+clients stay listed, usable and in Auto lists. That's unlike echo, which
+`INFERENCE_ECHO_MODEL=false` hides everywhere: echo isn't a file anyone
+chose to download, while hiding a 4.4 GiB model would strand it on the
+client with no way to delete it from the dashboard.
+
+The defaults come from one function, `models::priority::default_priority`,
+using real numbers:
+
+1. parameter count, largest first: the GGUF header's, else the Hub's, else
+   parsed from the inventory's `ModelMeta.parameters` ("7B", "0.5B");
+2. then bits per weight, most first: the file size × 8 / parameters, else
+   parsed from the quantization name ("Q8_0" before "Q4_K_M");
+3. then model id.
 
 Models without a parameter count come after those with one, and `echo` is
-always last. With today's built-in catalog that's the 7B model first, then
-the 0.5B (both entries have a parameter count and quantization), then
-`echo`.
+always last. Where clients' rows for one model disagree, the one with header
+facts wins, then the newest. With both test models installed that's the 7B
+first, then the 0.5B, then `echo`.
 
 `GET /api/me/model-priority` returns the list, in order, as
-`[{ model, model_name, enabled, offered, free }]`: `offered` when at least
-one connected client in the user's pool offers the model, `free` when one of
-those could take it right now. `PUT` takes `[{ model, enabled }]` in order
+`[{ model, model_name, enabled, offered, free, best_fit }]`: `offered` when at
+least one connected client in the user's pool offers the model, `free` when
+one of those could take it right now, and `best_fit` the best fit level
+(`gpu`, `partial`, `cpu`, `unknown`, `too_big`) among connected pool clients
+that have it (null for `echo` and when none is connected). `PUT` takes `[{ model, enabled }]` in order
 and replaces the user's rows in one transaction (an unknown or repeated id
-is a 400; catalog models left out keep their default position). `DELETE`
+is a 400; models left out keep their default position). `DELETE`
 goes back to the defaults. Both answer with the list as `GET` does.
 
 ### Submitting
@@ -149,12 +165,19 @@ the job's `candidates_json`. Editing the list later doesn't change jobs
 already queued. A Retry's default target is the job's original one, so an
 Auto reply retries as Auto, with a fresh snapshot.
 
-### Placement: capability first, the best available now
+### Placement: fit, then capability, the best available now
 
-On each pass, an Auto job walks its candidates in order and takes the
-**first model that has an eligible client free right now**, choosing the
-client with the same rules and `pick` order as a pool job for that model
-(`pick_auto` in `src/jobs/pick.rs`, over `pick`).
+On each pass, an Auto job makes up to **three passes** over its candidates
+(`pick_auto` in `src/jobs/pick.rs`, over `pick`). In pass *t* (0, 1, 2) it
+walks the candidates in order, considers only clients whose **fit tier**
+(below) for that model is at most *t*, and takes the **first model that has
+such a client free right now**, choosing the client with the same rules and
+`pick` order as a pool job for that model.
+
+- **Fit comes first.** A smaller model that fits a GPU beats a bigger one
+  that would only run on a laptop's CPU, and a busy GPU sends the next job
+  to the smaller model on another GPU rather than the bigger one on a CPU.
+  The CPU (tier 2) is used only when nothing in tiers 0 and 1 is free.
 
 - **Capability comes before warmth.** A free client with the 7B model cold
   beats a free client with the 0.5B model loaded. Within one model, warm
@@ -203,10 +226,17 @@ own tests) chooses in this order:
 1. **Not the client that just lost this job**, unless it's the only eligible
    one. Whatever lost it there (a flaky link, a wedged runtime) may happen
    again; but if it's the only choice, it may simply have reconnected.
-2. **The model already `loaded`, then `loading`, then `available`.** A warm
+2. **The best fit tier.** 0: the model fits on the GPU (or its fit is
+   unknown); 1: partly on the GPU; 2: CPU only, or probably too big. A cold
+   GPU beats a warm CPU. Nothing is excluded for it: the estimate
+   (`src/models/fit.rs`) can be wrong, and the client is the one that
+   refuses. Pinned jobs are unaffected (always tier 0). Tiers are cached per
+   (client, model) and worked out again when the client's `info` or
+   inventory arrives, or a model is installed on it.
+3. **The model already `loaded`, then `loading`, then `available`.** A warm
    model answers in seconds; a cold one can take a minute to load.
-3. **Fewest active attempts.**
-4. **Idle longest**, which spreads the load, then `client_id`, so the choice
+4. **Fewest active attempts.**
+5. **Idle longest**, which spreads the load, then `client_id`, so the choice
    is deterministic.
 
 (The spec listed "not the client that just lost it" third. It's first here so

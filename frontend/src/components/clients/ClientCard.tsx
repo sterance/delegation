@@ -349,6 +349,7 @@ export default function ClientCard({ client, history, config, meId, onRename, on
             clientId={client.client_id}
             clientName={client.friendly_name}
             config={config}
+            specs={client.specs}
           />
           <Divider sx={{ my: 1.5 }} />
           <Stack spacing={0.5}>

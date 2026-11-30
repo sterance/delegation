@@ -133,9 +133,9 @@ impl AttemptOutcome {
 pub enum Target {
     /// This client (directed assignment): a queue entry pinned to it.
     Client { client_id: String, model: String },
-    /// Any client the user may pool that offers `model` (a catalog id, or
-    /// `echo` while it's enabled). Catalog ids are the same on every
-    /// client, which is what makes this meaningful.
+    /// Any client the user may pool that offers `model` (a model id, or
+    /// `echo` while it's enabled). A Hub file's id is the same on every
+    /// client (`models::ids::model_id_for`), which is what makes this meaningful.
     Pool { model: String },
     /// The most capable model in the user's priority list that a client in
     /// their pool can run right now. The list is read from the database at

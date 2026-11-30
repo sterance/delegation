@@ -8,7 +8,11 @@
 
 use crate::config::MetricsLimits;
 use crate::metrics;
-use protocol::{GpuMetrics, Inventory, LocalModel, Metrics, ModelState, ServerMessage};
+use crate::models::fit::Machine;
+use protocol::{
+    GpuMetrics, HardwareSpecs, InferenceSettings, Inventory, LocalModel, Metrics, ModelState, RuntimeState,
+    ServerMessage,
+};
 use rand::RngExt as _;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -113,6 +117,8 @@ struct Conn {
     outbound: mpsc::Sender<ServerMessage>,
     /// From the client's latest `model_inventory`; None until it sends one.
     inventory: Option<Arc<Inventory>>,
+    /// From its `info`; None until it sends one.
+    specs: Option<Arc<HardwareSpecs>>,
     samples: VecDeque<Sample>,
     last_accepted: Option<Instant>,
 }
@@ -156,6 +162,7 @@ impl Live {
                 kick: kick.clone(),
                 outbound: outbound_tx,
                 inventory: None,
+                specs: None,
                 samples: VecDeque::with_capacity(self.limits.history_samples),
                 last_accepted: None,
             },
@@ -196,6 +203,86 @@ impl Live {
             }
             None => false,
         }
+    }
+
+    /// Stores `conn_id`'s hardware specs (its `info`). Returns false if that
+    /// connection is no longer the client's current one.
+    pub fn set_specs(&self, client_id: &str, conn_id: u64, specs: HardwareSpecs) -> bool {
+        let mut inner = self.lock();
+        match inner.conns.get_mut(client_id).filter(|c| c.id == conn_id) {
+            Some(conn) => {
+                conn.specs = Some(Arc::new(specs));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// What fit is judged against for a connected client: its GPUs that the
+    /// selected runtime can use (never shared-memory ones), RAM and free
+    /// disk. None while it isn't connected.
+    ///
+    /// GPUs: a `cpu` runtime, or a selected one that `failed`, has none; a
+    /// `cuda-*` one has the NVIDIA GPUs; `vulkan` (or none reported yet) has
+    /// every dedicated GPU. VRAM comes from the latest tick (NVML) when it
+    /// names the GPU, else from the specs. RAM likewise.
+    pub fn machine(&self, client_id: &str, inference: &InferenceSettings) -> Option<Machine> {
+        let inner = self.lock();
+        let conn = inner.conns.get(client_id)?;
+        let latest = conn.samples.back();
+        let selected = conn
+            .inventory
+            .as_ref()
+            .and_then(|i| i.runtimes.iter().find(|r| r.selected));
+        let vendor_filter: Option<&str> = match selected {
+            Some(r) if r.state == RuntimeState::Failed || r.variant == "cpu" => Some(""),
+            Some(r) if r.variant.starts_with("cuda") => Some("nvidia"),
+            _ => None,
+        };
+        let gpu_vram_bytes = match vendor_filter {
+            Some("") => Vec::new(),
+            _ => conn
+                .specs
+                .as_ref()
+                .map(|specs| {
+                    specs
+                        .gpus
+                        .iter()
+                        .filter(|g| !g.vram_shared)
+                        .filter(|g| {
+                            vendor_filter.is_none_or(|v| {
+                                g.vendor
+                                    .as_deref()
+                                    .is_some_and(|gv| gv.to_ascii_lowercase().contains(v))
+                            })
+                        })
+                        .filter_map(|g| {
+                            let nvml = latest.and_then(|s| {
+                                s.gpus
+                                    .iter()
+                                    .find(|m| g.model.as_deref() == Some(m.name.as_str()))
+                                    .map(|m| m.vram_total_bytes)
+                            });
+                            nvml.filter(|v| *v > 0).or(g.vram_bytes).filter(|v| *v > 0)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        let ram_total_bytes = latest
+            .map(|s| s.ram_total_bytes)
+            .filter(|r| *r > 0)
+            .or_else(|| conn.specs.as_ref()?.memory.as_ref()?.total_bytes);
+        let disk_free_bytes = conn.inventory.as_ref().map(|i| i.storage.free_bytes).filter(|f| *f > 0);
+        Some(Machine {
+            gpu_vram_bytes,
+            ram_total_bytes,
+            disk_free_bytes,
+            parallel: inference.max_concurrent.max(1),
+            gpu_margin_bytes: inference.gpu_fit_margin_mib << 20,
+            disk_reserve_bytes: inference.disk_reserve_mb << 20,
+            unified_memory: false,
+        })
     }
 
     /// A connected client's latest inventory.
@@ -536,6 +623,90 @@ mod tests {
             conn.outbound.recv().await,
             Some(ServerMessage::ChatCancel { request_id }) if request_id == "r"
         ));
+    }
+
+    #[test]
+    fn machine_facts_follow_the_selected_runtime() {
+        use protocol::hardware::{Gpu, Memory};
+        use protocol::{Backend, RuntimeInfo};
+        let live = live(60);
+        let inference = InferenceSettings::default();
+        assert_eq!(live.machine("c", &inference), None, "not connected");
+        let conn = live.register("c");
+        let gpu = |model: &str, vendor: &str, vram: u64, shared: bool| Gpu {
+            model: Some(model.into()),
+            vendor: Some(vendor.into()),
+            vram_bytes: Some(vram),
+            vram_shared: shared,
+            ..Gpu::default()
+        };
+        live.set_specs(
+            "c",
+            conn.id,
+            HardwareSpecs {
+                memory: Some(Memory {
+                    total_bytes: Some(32 << 30),
+                    ..Memory::default()
+                }),
+                gpus: vec![
+                    gpu("RTX 3070", "NVIDIA", 8 << 30, false),
+                    gpu("Radeon", "AMD", 4 << 30, false),
+                    gpu("UHD 630", "Intel", 1 << 30, true),
+                ],
+                ..HardwareSpecs::default()
+            },
+        );
+        let m = live.machine("c", &inference).unwrap();
+        assert_eq!(
+            m.gpu_vram_bytes,
+            vec![8 << 30, 4 << 30],
+            "nothing selected: every dedicated GPU"
+        );
+        assert_eq!(m.ram_total_bytes, Some(32 << 30));
+        assert_eq!((m.disk_free_bytes, m.parallel, m.gpu_margin_bytes), (None, 1, 1 << 30));
+
+        let runtime = |variant: &str, state: RuntimeState| Inventory {
+            storage: protocol::Storage {
+                models_bytes: 0,
+                free_bytes: 100,
+            },
+            runtimes: vec![RuntimeInfo {
+                backend: Backend::LlamaCpp,
+                version: "b1".into(),
+                variant: variant.into(),
+                state,
+                selected: true,
+                automatic: true,
+                devices: vec![],
+                error: None,
+            }],
+            ..Inventory::default()
+        };
+        live.set_inventory("c", conn.id, runtime("cuda-12", RuntimeState::Ready));
+        // NVML's total, from the latest tick, beats the specs.
+        let mut tick = metrics(1.0);
+        tick.ram_total_bytes = 31 << 30;
+        tick.gpus = vec![GpuMetrics {
+            name: "RTX 3070".into(),
+            utilisation_percent: 0.0,
+            vram_used_bytes: 0,
+            vram_total_bytes: 7 << 30,
+            power_watts: None,
+            temp_celsius: None,
+        }];
+        live.record_sample("c", conn.id, tick, Instant::now());
+        let m = live.machine("c", &inference).unwrap();
+        assert_eq!(m.gpu_vram_bytes, vec![7 << 30], "CUDA: NVIDIA only");
+        assert_eq!((m.ram_total_bytes, m.disk_free_bytes), (Some(31 << 30), Some(100)));
+        live.set_inventory("c", conn.id, runtime("cpu", RuntimeState::Ready));
+        assert!(live.machine("c", &inference).unwrap().gpu_vram_bytes.is_empty());
+        live.set_inventory("c", conn.id, runtime("vulkan", RuntimeState::Failed));
+        assert!(
+            live.machine("c", &inference).unwrap().gpu_vram_bytes.is_empty(),
+            "it failed"
+        );
+        live.set_inventory("c", conn.id, runtime("vulkan", RuntimeState::Ready));
+        assert_eq!(live.machine("c", &inference).unwrap().gpu_vram_bytes.len(), 2);
     }
 
     /// Whether a `Notified` future is already complete (a stored permit).

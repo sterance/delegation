@@ -12,7 +12,7 @@
 
 use crate::auth::{self, handlers as auth_api};
 use crate::http::{self, ApiError, ApiResult};
-use crate::{chat, clients, db, jobs, models, ws, AppState};
+use crate::{chat, clients, db, hub, jobs, models, ws, AppState};
 use axum::{
     extract::{MatchedPath, Request, State},
     handler::Handler,
@@ -108,7 +108,9 @@ pub fn api_routes() -> ApiRoutes {
         .get("/pairing-codes/{code}/status", clients::pairing_code_status)
         .get("/dashboard-config", clients::dashboard_config)
         // models on clients
-        .get("/models/catalog", models::list_catalog)
+        .get("/test-models", hub::api::test_models)
+        .get("/hub/models", hub::api::search)
+        .get("/hub/models/{owner}/{name}/files", hub::api::repo_files)
         .get("/clients/{client_id}/models", models::client_models)
         .post("/clients/{client_id}/models", models::install)
         .delete("/clients/{client_id}/models/{model_id}", models::delete_model)

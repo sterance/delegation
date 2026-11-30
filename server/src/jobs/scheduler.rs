@@ -21,8 +21,9 @@ use crate::access::{self, PlacementClient};
 use crate::db::Db;
 use crate::live::{usable, Live};
 use crate::log;
+use crate::models::installed::Installed;
 use crate::replies::ReplyRunner;
-use protocol::{Backend, ModelState};
+use protocol::{Backend, InferenceSettings, ModelState};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
@@ -103,6 +104,11 @@ pub struct Scheduler {
     /// `INFERENCE_MAX_CONCURRENT`, which every client is sent in `welcome`.
     max_concurrent: usize,
     echo_enabled: bool,
+    inference: InferenceSettings,
+    /// What's installed where, for fit tiers.
+    installed: Arc<Installed>,
+    /// Fit tiers by (client, model), until the client's info or inventory changes.
+    fit_tiers: Mutex<HashMap<(String, String), u8>>,
     state: Mutex<State>,
     wake: Arc<Notify>,
 }
@@ -115,7 +121,13 @@ struct Failure {
 }
 
 impl Scheduler {
-    pub fn new(db: Db, live: Arc<Live>, settings: JobSettings, max_concurrent: usize, echo_enabled: bool) -> Arc<Self> {
+    pub fn new(
+        db: Db,
+        live: Arc<Live>,
+        settings: JobSettings,
+        inference: InferenceSettings,
+        installed: Arc<Installed>,
+    ) -> Arc<Self> {
         Arc::new(Scheduler {
             db,
             // One signal for everything: clients coming and going, and the
@@ -123,10 +135,45 @@ impl Scheduler {
             wake: live.changed.clone(),
             live,
             settings,
-            max_concurrent: max_concurrent.max(1),
-            echo_enabled,
+            max_concurrent: (inference.max_concurrent as usize).max(1),
+            echo_enabled: inference.echo_model_enabled,
+            inference,
+            installed,
+            fit_tiers: Mutex::new(HashMap::new()),
             state: Mutex::new(State::default()),
         })
+    }
+
+    /// The client's machine or models changed (its `info`, an inventory,
+    /// an install): its fit tiers are worked out again.
+    pub fn forget_fit(&self, client_id: &str) {
+        self.fit_tiers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(client, _), _| client != client_id);
+    }
+
+    /// How well `model` fits on `client_id` (`FitLevel::tier`), cached. A
+    /// model with no row (echo) is tier 0; so is one on a client whose
+    /// machine isn't known.
+    fn fit_tier(&self, client_id: &str, model: &str) -> u8 {
+        let key = (client_id.to_string(), model.to_string());
+        if let Some(tier) = self.fit_tiers.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return *tier;
+        }
+        let tier = self
+            .installed
+            .get(client_id, model)
+            .and_then(|m| crate::models::installed_fit(&self.live, &self.inference, &m))
+            .map_or(0, |fit| fit.level.tier());
+        // Only for connected clients: an offline one is asked again when it's back.
+        if self.live.sender(client_id).is_some() {
+            self.fit_tiers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, tier);
+        }
+        tier
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -416,6 +463,12 @@ impl Scheduler {
                                 busy_with_another_model: running
                                     .is_some_and(|models| models.iter().any(|m| m != model)),
                                 last_finished: state.last_finished.get(&client.client_id).map(|at| at.into_std()),
+                                // Pinned jobs go where they're told.
+                                fit_tier: if entry.target.pinned_client().is_some() {
+                                    0
+                                } else {
+                                    self.fit_tier(&client.client_id, model)
+                                },
                             }
                         })
                         .collect();

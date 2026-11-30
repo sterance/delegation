@@ -351,15 +351,10 @@ impl ReplyRunner {
         chat: ChatSettings,
         inference: InferenceSettings,
         jobs: JobSettings,
+        installed: Arc<crate::models::installed::Installed>,
     ) -> Arc<Self> {
         let (writes, rx) = mpsc::unbounded_channel();
-        let scheduler = Scheduler::new(
-            db.clone(),
-            live.clone(),
-            jobs,
-            inference.max_concurrent as usize,
-            inference.echo_model_enabled,
-        );
+        let scheduler = Scheduler::new(db.clone(), live.clone(), jobs, inference, installed);
         let runner = Arc::new(ReplyRunner {
             db,
             live,
@@ -1479,7 +1474,8 @@ mod tests {
         let owner = add_user(&db, "alice", "user");
         add_client(&db, "c1", &owner);
         let conn = connect(&live);
-        let runner = ReplyRunner::new(db.clone(), live.clone(), chat, inference_settings(), jobs);
+        let installed = crate::models::installed::Installed::load(&db).unwrap();
+        let runner = ReplyRunner::new(db.clone(), live.clone(), chat, inference_settings(), jobs, installed);
         Fixture {
             db,
             live,

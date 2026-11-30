@@ -78,7 +78,7 @@ class LlamaTest(RepoTest):
 
     def run_check(self, release, verify, **kw):
         get_json = lambda url: [{"tag_name": "v0.9.0", "draft": False}, release, {"tag_name": "b99999999", "draft": True}]
-        args = self.repo.args(verify_downloads=False, catalog=None, **kw)
+        args = self.repo.args(verify_downloads=False, **kw)
         return llama_cpp.check(args, get_json=get_json, verify=verify)
 
     def verify_from(self, release):
@@ -159,20 +159,6 @@ class LlamaTest(RepoTest):
         rel = self.release_for(self.new_tag())
         p = self.run_check(rel, lambda url: self.fail("downloaded"), dry_run=True)
         self.assertIn("dry run", p.body)
-
-    def test_catalog_notes(self):
-        f = self.repo.dir / "catalog.json"
-        f.write_text(json.dumps([{"id": "a", "min_runtime_version": "b15"}, {"id": "b", "min_runtime_version": "b30"}]))
-        self.assertEqual(len(llama_cpp.catalog_notes(f, "b10", "b20")), 1)
-
-
-
-
-class ContractTest(RepoTest):
-    """Infra's custom-check contract: UPDATE_OUT/result.json and body.md."""
-
-    pins = LlamaTest.pins
-    release_for = LlamaTest.release_for
 
     def test_a_proposal_is_written_for_infra(self):
         new = "b" + str(llama_cpp.tag_number(json.loads(self.repo.read(llama_cpp.PINS))["version"]) + 7)

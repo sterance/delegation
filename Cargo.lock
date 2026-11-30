@@ -717,6 +717,7 @@ dependencies = [
  "tokio",
  "tower",
  "tower-http",
+ "ureq",
  "uuid",
 ]
 

@@ -1,7 +1,7 @@
 // Display formatting for the hardware specs clients report. The server
 // passes raw units through untouched; everything human-readable is here.
 
-import type { Avx512, CatalogEntry, Cpu, Disk, Gpu, HardwareSpecs, Memory } from '../api'
+import type { Avx512, Cpu, Disk, Fit, Gpu, HardwareSpecs, Memory, ModelMeta } from '../api'
 
 export const MISSING = '—'
 
@@ -15,11 +15,86 @@ export function formatGib(bytes: number): string {
   return (bytes / GIB).toFixed(1)
 }
 
-/** A catalog entry's details, missing parts left out: "7B · Q4_K_M · 4.4 GiB". */
-export function formatCatalogDetails(entry: CatalogEntry): string {
-  return [entry.meta.parameters, entry.meta.quantization, `${formatGib(entry.size_bytes)} GiB`]
+/** A model's details, missing parts left out: "7.6B · Q4_K_M · 4.4 GiB". */
+export function formatModelDetails(meta: Pick<ModelMeta, 'parameters' | 'quantization'>, sizeBytes: number | null): string {
+  return [meta.parameters, meta.quantization, sizeBytes != null && sizeBytes > 0 ? `${formatGib(sizeBytes)} GiB` : null]
     .filter((part): part is string => Boolean(part))
     .join(' · ')
+}
+
+/** A parameter count, as the server writes it: "7.6B", "0.5B", "135M", "32B". */
+export function formatParams(n: number): string {
+  const b = n / 1e9
+  if (b >= 10) return `${Math.floor(b)}B`
+  const tenths = Math.round(b * 10)
+  if (tenths >= 5) return tenths >= 100 ? '10B' : `${(tenths / 10).toFixed(1)}B`
+  return `${Math.round(n / 1e6)}M`
+}
+
+/** 123456 -> "123K", 2500000 -> "2.5M", 950 -> "950". */
+export function formatCompact(n: number): string {
+  if (n >= 1e6) return `${trimNumber(n / 1e6, n >= 1e7 ? 0 : 1)}M`
+  if (n >= 1e3) return `${trimNumber(n / 1e3, n >= 1e4 ? 0 : 1)}K`
+  return String(n)
+}
+
+/** An ISO timestamp, relative to now: "just now", "5 min ago", "3 days ago", "2 mo ago", "1 yr ago". */
+export function formatRelative(iso: string | null | undefined, now: number = Date.now()): string {
+  if (!iso) return MISSING
+  const then = Date.parse(iso)
+  if (Number.isNaN(then)) return MISSING
+  const minutes = Math.max(0, (now - then) / 60_000)
+  if (minutes < 1) return 'just now'
+  if (minutes < 60) return `${Math.floor(minutes)} min ago`
+  const hours = minutes / 60
+  if (hours < 24) return `${Math.floor(hours)} h ago`
+  const days = hours / 24
+  if (days < 30) return `${Math.floor(days)} day${Math.floor(days) === 1 ? '' : 's'} ago`
+  if (days < 365) return `${Math.floor(days / 30)} mo ago`
+  return `${Math.floor(days / 365)} yr ago`
+}
+
+/** Binary units for memory: "4.4 GiB", "448 MiB". */
+export function formatMemoryBytes(bytes: number): string {
+  return bytes >= GIB ? `${formatGib(bytes)} GiB` : `${Math.round(bytes / 1024 ** 2)} MiB`
+}
+
+/** A context in tokens: 8192 -> "8K", 1000 -> "1000". */
+export function formatContext(tokens: number): string {
+  return tokens >= 1024 && tokens % 1024 === 0 ? `${tokens / 1024}K` : String(tokens)
+}
+
+/** A fit's label: the meaning is always in the words, never in the colour alone. */
+export function fitLabel(fit: Pick<Fit, 'level' | 'rough'> & { gpu_share?: number | null }, machineHasGpu: boolean): string {
+  const rough = fit.rough ? '~' : ''
+  switch (fit.level) {
+    case 'gpu':
+      return `${rough}Fits on GPU`
+    case 'partial':
+      return fit.gpu_share != null
+        ? `${rough}Partly on GPU (~${Math.round(fit.gpu_share * 100)} %)`
+        : `${rough}Partly on GPU`
+    case 'cpu':
+      return `${rough}${machineHasGpu ? 'CPU only' : 'Runs on CPU'}`
+    case 'too_big':
+      return `${rough}Too big`
+    case 'unknown':
+      return 'Fit unknown'
+  }
+}
+
+/** What a fit is made of, for its tooltip. */
+export function fitExplanation(fit: Fit): string {
+  if (fit.level === 'unknown') return "This client hasn't reported its memory yet."
+  const slots = `${fit.slots} slot${fit.slots === 1 ? '' : 's'}`
+  const kv = `${formatMemoryBytes(fit.kv_bytes)} KV cache${fit.rough ? ' (estimated roughly)' : ''} (${formatContext(fit.context)} context × ${slots})`
+  const need = `Needs about ${formatMemoryBytes(fit.need_bytes)}: ${formatMemoryBytes(fit.weights_bytes)} weights + ${kv} + ${formatMemoryBytes(fit.overhead_bytes)} working memory.`
+  const gpu =
+    fit.gpu_total_bytes > 0
+      ? `GPU budget ${formatMemoryBytes(fit.gpu_budget_bytes)} (${formatVramBytes(fit.gpu_total_bytes).replace(' GB', ' GiB')} − ${formatMemoryBytes(fit.gpu_margin_bytes)} margin)`
+      : 'No GPU used'
+  const ram = fit.ram_budget_bytes != null ? `, RAM budget ${formatMemoryBytes(fit.ram_budget_bytes)}` : ''
+  return `${need} ${gpu}${ram}.`
 }
 
 /** 600 -> "10 minutes", 90 -> "90 seconds", 3600 -> "1 hour". */

@@ -1,18 +1,22 @@
 //! Each user's Auto priority list: which models an Auto job may run on, most
 //! capable first, and which of them are switched off.
 //!
-//! The list holds every catalog entry, plus `echo` while it's enabled, even
-//! models none of the user's clients has right now, so the order survives a
-//! client going offline. It's stored as `user_model_priority` rows; no rows
-//! means the defaults ([`default_priority`]), and a model the user has never
-//! ordered (a new catalog entry) is slotted in at its default position,
-//! enabled.
+//! The list is what's installed in the user's pool: every model with a
+//! `client_models` row on a client they can Pool, offline clients included
+//! (so the order survives a client going offline), plus `echo` while it's
+//! enabled. It's stored as `user_model_priority` rows; no rows means the
+//! defaults ([`default_priority`]: largest models first, by their real
+//! parameter counts, then the most bits per weight), and a model the user
+//! has never ordered (one just installed) is slotted in at its default
+//! position, enabled. Rows for models no longer on any of their clients
+//! are kept but hidden: if the model comes back, so does its place.
 //!
 //! An Auto job takes a snapshot of the enabled models at submit, so editing
 //! the list never changes a job that's already queued.
 
-use super::catalog::Catalog;
-use crate::auth::CurrentUser;
+use super::fit::FitLevel;
+use super::installed::InstalledModel;
+use crate::auth::{CurrentUser, User};
 use crate::chat::{pool_availability, reachable};
 use crate::http::{ApiError, ApiJson, ApiResult};
 use crate::AppState;
@@ -21,41 +25,11 @@ use axum::{extract::State, Json};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// The built-in test model's id and name, as clients report it.
 pub const ECHO_MODEL: &str = "echo";
 pub const ECHO_NAME: &str = "Echo (test model)";
-
-/// A parameter count such as "7B", "0.5B", "135M" or "8x7B", in parameters.
-fn parameters(text: &str) -> Option<f64> {
-    let text = text.trim().to_ascii_uppercase();
-    let (experts, size) = match text.split_once('X') {
-        Some((n, rest)) => (n.trim().parse::<f64>().ok()?, rest.trim().to_string()),
-        None => (1.0, text),
-    };
-    let unit = size.chars().last()?;
-    let scale = match unit {
-        'K' => 1e3,
-        'M' => 1e6,
-        'B' => 1e9,
-        'T' => 1e12,
-        _ => return None,
-    };
-    let number: f64 = size[..size.len() - 1].trim().parse().ok()?;
-    (number.is_finite() && number > 0.0).then_some(experts * number * scale)
-}
-
-/// Bits per weight from a quantization such as "Q8_0", "Q4_K_M", "IQ3_XS",
-/// "F16" or "BF16".
-fn quantization_bits(text: &str) -> Option<u32> {
-    let text = text.trim().to_ascii_uppercase();
-    let rest = ["IQ", "Q", "BF", "FP", "F"]
-        .iter()
-        .find_map(|prefix| text.strip_prefix(prefix))?;
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok().filter(|bits| *bits > 0)
-}
 
 /// Known before unknown, then larger first.
 fn descending<T: PartialOrd>(a: Option<T>, b: Option<T>) -> Ordering {
@@ -67,24 +41,37 @@ fn descending<T: PartialOrd>(a: Option<T>, b: Option<T>) -> Ordering {
     }
 }
 
-/// The default order, until the Hugging Face catalog replaces it: parameter
-/// count, largest first; then quantization bits, most first (Q8 before Q4);
-/// then catalog order. Models without a parameter count come after those
-/// with one, and `echo` is always last (callers drop it while it's off).
-pub fn default_priority(catalog: &Catalog) -> Vec<String> {
-    let mut entries: Vec<_> = catalog
-        .list()
+/// One row per model id: where clients' rows disagree, the one with header
+/// facts, then the newest.
+fn by_model(models: &[InstalledModel]) -> Vec<&InstalledModel> {
+    let mut best: HashMap<&str, &InstalledModel> = HashMap::new();
+    for m in models.iter().filter(|m| m.row.model_id != ECHO_MODEL) {
+        best.entry(m.row.model_id.as_str())
+            .and_modify(|current| {
+                let better =
+                    (m.arch.is_some(), &m.row.installed_at) > (current.arch.is_some(), &current.row.installed_at);
+                if better {
+                    *current = m;
+                }
+            })
+            .or_insert(m);
+    }
+    best.into_values().collect()
+}
+
+/// The default order: parameter count, largest first (unknown after
+/// known); then bits per weight, most first (computed from the size, else
+/// parsed from the quantization name); then model id. `echo` is always
+/// last (callers drop it while it's off).
+pub fn default_priority(models: &[InstalledModel]) -> Vec<String> {
+    let mut entries: Vec<(String, Option<u64>, Option<f64>)> = by_model(models)
         .into_iter()
-        .filter(|e| e.id != ECHO_MODEL)
-        .map(|e| {
-            let params = e.meta.parameters.as_deref().and_then(parameters);
-            let bits = e.meta.quantization.as_deref().and_then(quantization_bits);
-            (e.id, params, bits)
-        })
+        .map(|m| (m.row.model_id.clone(), m.parameter_count(), m.bits_for_ordering()))
         .collect();
-    // Stable, so ties keep catalog order.
-    entries.sort_by(|(_, a_params, a_bits), (_, b_params, b_bits)| {
-        descending(*a_params, *b_params).then(descending(*a_bits, *b_bits))
+    entries.sort_by(|(a_id, a_params, a_bits), (b_id, b_params, b_bits)| {
+        descending(*a_params, *b_params)
+            .then(descending(*a_bits, *b_bits))
+            .then(a_id.cmp(b_id))
     });
     entries
         .into_iter()
@@ -115,10 +102,19 @@ pub struct PriorityItem {
     pub enabled: bool,
 }
 
-/// Every model the list may hold, in the default order, with its name.
-fn known_models(catalog: &Catalog, echo_enabled: bool) -> Vec<(String, String)> {
-    let names = catalog.list();
-    default_priority(catalog)
+/// Every model the list may hold, in the default order, with its name: the
+/// most recently installed row's.
+pub fn known_models(models: &[InstalledModel], echo_enabled: bool) -> Vec<(String, String)> {
+    let mut names: HashMap<&str, (&str, &str)> = HashMap::new();
+    for m in models {
+        let entry = names
+            .entry(m.row.model_id.as_str())
+            .or_insert((m.row.installed_at.as_str(), m.row.display_name.as_str()));
+        if m.row.installed_at.as_str() > entry.0 {
+            *entry = (m.row.installed_at.as_str(), m.row.display_name.as_str());
+        }
+    }
+    default_priority(models)
         .into_iter()
         .filter(|id| echo_enabled || id != ECHO_MODEL)
         .map(|id| {
@@ -126,30 +122,19 @@ fn known_models(catalog: &Catalog, echo_enabled: bool) -> Vec<(String, String)> 
                 ECHO_NAME.to_string()
             } else {
                 names
-                    .iter()
-                    .find(|e| e.id == id)
-                    .map_or_else(|| id.clone(), |e| e.display_name.clone())
+                    .get(id.as_str())
+                    .map_or_else(|| id.clone(), |(_, n)| n.to_string())
             };
             (id, name)
         })
         .collect()
 }
 
-/// `user_id`'s list, in order, disabled models included.
-pub fn user_priority(
-    conn: &Connection,
-    user_id: &str,
-    catalog: &Catalog,
-    echo_enabled: bool,
-) -> Result<Vec<PriorityItem>> {
-    let known = known_models(catalog, echo_enabled);
-    let mut stmt = conn
-        .prepare_cached("SELECT model, enabled FROM user_model_priority WHERE user_id = ?1 ORDER BY position, model")?;
-    let stored: Vec<(String, bool)> = stmt
-        .query_map([user_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<Vec<(String, bool)>>>()?
+/// `user_id`'s list over `known` (from [`known_models`]), in order,
+/// disabled models included. Stored rows for other models stay hidden.
+pub fn user_priority(conn: &Connection, user_id: &str, known: &[(String, String)]) -> Result<Vec<PriorityItem>> {
+    let stored: Vec<(String, bool)> = stored_rows(conn, user_id)?
         .into_iter()
-        // A model that has left the catalog (or echo, while it's off).
         .filter(|(model, _)| known.iter().any(|(id, _)| id == model))
         .collect();
     let defaults: Vec<String> = known.iter().map(|(id, _)| id.clone()).collect();
@@ -167,17 +152,44 @@ pub fn user_priority(
         .collect())
 }
 
+/// Every stored row, in order.
+fn stored_rows(conn: &Connection, user_id: &str) -> Result<Vec<(String, bool)>> {
+    let mut stmt = conn
+        .prepare_cached("SELECT model, enabled FROM user_model_priority WHERE user_id = ?1 ORDER BY position, model")?;
+    let rows = stmt
+        .query_map([user_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(String, bool)>>>()?;
+    Ok(rows)
+}
+
 /// The models an Auto job of `user_id`'s may run on, best first: the
 /// enabled part of their list.
 pub fn enabled_models(list: &[PriorityItem]) -> Vec<String> {
     list.iter().filter(|i| i.enabled).map(|i| i.model.clone()).collect()
 }
 
-/// Replaces `user_id`'s rows with `list`, in one transaction.
-pub fn save_priority(conn: &mut Connection, user_id: &str, list: &[(String, bool)]) -> Result<()> {
+/// Replaces `user_id`'s rows with `list`, in one transaction. Rows for
+/// models outside `known` (hidden: not on any of their clients now) are
+/// kept, back at their old positions, so a model that returns keeps its place.
+pub fn save_priority(
+    conn: &mut Connection,
+    user_id: &str,
+    list: &[(String, bool)],
+    known: &HashSet<String>,
+) -> Result<()> {
     let tx = conn.transaction()?;
+    let hidden: Vec<(usize, String, bool)> = stored_rows(&tx, user_id)?
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (model, _))| !known.contains(model) && !list.iter().any(|(m, _)| m == model))
+        .map(|(position, (model, enabled))| (position, model, enabled))
+        .collect();
+    let mut all: Vec<(String, bool)> = list.to_vec();
+    for (position, model, enabled) in hidden {
+        all.insert(position.min(all.len()), (model, enabled));
+    }
     tx.execute("DELETE FROM user_model_priority WHERE user_id = ?1", [user_id])?;
-    for (position, (model, enabled)) in list.iter().enumerate() {
+    for (position, (model, enabled)) in all.iter().enumerate() {
         tx.execute(
             "INSERT INTO user_model_priority (user_id, model, position, enabled) VALUES (?1, ?2, ?3, ?4)",
             (user_id, model, position as i64, enabled),
@@ -205,13 +217,43 @@ pub struct PriorityView {
     pub offered: bool,
     /// One of those clients could take it right now.
     pub free: bool,
+    /// The best fit among connected pool clients that have it.
+    pub best_fit: Option<FitLevel>,
+}
+
+/// What's installed on the clients `user` can Pool, offline ones included.
+async fn pool_models(state: &AppState, user: &User) -> ApiResult<Vec<InstalledModel>> {
+    let clients = reachable(state, user).await?;
+    Ok(state
+        .installed
+        .on_clients(clients.iter().filter(|c| c.can_pool).map(|c| c.client_id.as_str())))
 }
 
 /// The user's list with what their pool offers right now.
-pub async fn priority_view(state: &AppState, user: &crate::auth::User) -> ApiResult<Vec<PriorityView>> {
-    let list = load(state, &user.id).await?;
+pub async fn priority_view(state: &AppState, user: &User) -> ApiResult<Vec<PriorityView>> {
+    let list = load(state, user).await?;
     let clients = reachable(state, user).await?;
     let availability = pool_availability(state, &clients);
+    let connected: HashSet<&str> = clients
+        .iter()
+        .filter(|c| c.can_pool && c.connected)
+        .map(|c| c.client_id.as_str())
+        .collect();
+    let installed = state.installed.on_clients(connected.iter().copied());
+    let inference = &state.settings.client.inference;
+    let mut best: HashMap<&str, FitLevel> = HashMap::new();
+    for m in &installed {
+        let Some(fit) = super::installed_fit(&state.live, inference, m) else {
+            continue;
+        };
+        best.entry(m.row.model_id.as_str())
+            .and_modify(|b| {
+                if fit.level.rank() < b.rank() {
+                    *b = fit.level;
+                }
+            })
+            .or_insert(fit.level);
+    }
     Ok(list
         .into_iter()
         .map(|item| {
@@ -219,6 +261,7 @@ pub async fn priority_view(state: &AppState, user: &crate::auth::User) -> ApiRes
             PriorityView {
                 offered: here.clients > 0,
                 free: here.free_clients > 0,
+                best_fit: best.get(item.model.as_str()).copied(),
                 model: item.model,
                 model_name: item.model_name,
                 enabled: item.enabled,
@@ -227,20 +270,15 @@ pub async fn priority_view(state: &AppState, user: &crate::auth::User) -> ApiRes
         .collect())
 }
 
-/// `user_id`'s list, from the database.
-pub async fn load(state: &AppState, user_id: &str) -> ApiResult<Vec<PriorityItem>> {
-    let (catalog, echo_enabled) = (
-        state.catalog.clone(),
-        state.settings.client.inference.echo_model_enabled,
-    );
-    let user_id = user_id.to_string();
-    Ok(state
-        .db
-        .call(move |c| user_priority(c, &user_id, &catalog, echo_enabled))
-        .await?)
+/// `user`'s list, from what's installed in their pool and the database.
+pub async fn load(state: &AppState, user: &User) -> ApiResult<Vec<PriorityItem>> {
+    let models = pool_models(state, user).await?;
+    let known = known_models(&models, state.settings.client.inference.echo_model_enabled);
+    let user_id = user.id.clone();
+    Ok(state.db.call(move |c| user_priority(c, &user_id, &known)).await?)
 }
 
-/// `GET /api/me/model-priority`: `[{ model, model_name, enabled, offered, free }]`, in order.
+/// `GET /api/me/model-priority`: `[{ model, model_name, enabled, offered, free, best_fit }]`, in order.
 pub async fn get_priority(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
@@ -256,14 +294,15 @@ pub struct PriorityEntry {
 }
 
 /// `PUT /api/me/model-priority`: `[{ model, enabled }]`, in order. Replaces
-/// the user's list; catalog models left out keep their default position.
+/// the user's list; models left out keep their default position.
 /// Answers with the list as `GET` does.
 pub async fn put_priority(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     ApiJson(body): ApiJson<Vec<PriorityEntry>>,
 ) -> ApiResult<Json<Vec<PriorityView>>> {
-    let known = known_models(&state.catalog, state.settings.client.inference.echo_model_enabled);
+    let models = pool_models(&state, &user).await?;
+    let known = known_models(&models, state.settings.client.inference.echo_model_enabled);
     let mut seen = HashSet::new();
     for entry in &body {
         if !known.iter().any(|(id, _)| *id == entry.model) {
@@ -275,7 +314,11 @@ pub async fn put_priority(
     }
     let list: Vec<(String, bool)> = body.into_iter().map(|e| (e.model, e.enabled)).collect();
     let user_id = user.id.clone();
-    state.db.call(move |c| save_priority(c, &user_id, &list)).await?;
+    let known: HashSet<String> = known.into_iter().map(|(id, _)| id).collect();
+    state
+        .db
+        .call(move |c| save_priority(c, &user_id, &list, &known))
+        .await?;
     Ok(Json(priority_view(&state, &user).await?))
 }
 
@@ -293,64 +336,52 @@ pub async fn delete_priority(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::{Backend, ModelMeta, ModelSource, ModelSpec};
+    use crate::models::installed::ClientModelRow;
+    use crate::models::test_models;
 
-    fn spec(id: &str, parameters: Option<&str>, quantization: Option<&str>) -> ModelSpec {
-        ModelSpec {
-            id: id.into(),
-            display_name: format!("{id} name"),
-            backend: Backend::LlamaCpp,
-            source: ModelSource {
-                url: "https://example.invalid/m.gguf".into(),
-                sha256: "0".repeat(64),
-                size_bytes: 1,
-            },
-            context_length: None,
-            meta: ModelMeta {
-                family: None,
+    fn installed(id: &str, parameters: Option<&str>, quantization: Option<&str>, size: u64) -> InstalledModel {
+        InstalledModel {
+            row: ClientModelRow {
+                client_id: "c".into(),
+                model_id: id.into(),
+                display_name: format!("{id} name"),
+                repo: None,
+                file: None,
+                revision: None,
+                sha256: None,
+                size_bytes: size,
                 parameters: parameters.map(Into::into),
+                parameter_count: None,
                 quantization: quantization.map(Into::into),
+                context_length: None,
+                installed_by: None,
+                installed_at: "2026-01-01T00:00:00Z".into(),
+                last_seen_at: None,
             },
-            min_runtime_version: None,
+            arch: None,
         }
     }
 
     #[test]
-    fn sizes_and_quantizations_parse() {
-        assert_eq!(parameters("7B"), Some(7e9));
-        assert_eq!(parameters("0.5b"), Some(0.5e9));
-        assert_eq!(parameters("135M"), Some(135e6));
-        assert_eq!(parameters("8x7B"), Some(56e9));
-        for bad in ["", "B", "seven", "7", "-1B"] {
-            assert_eq!(parameters(bad), None, "{bad:?}");
-        }
-        assert_eq!(quantization_bits("Q8_0"), Some(8));
-        assert_eq!(quantization_bits("Q4_K_M"), Some(4));
-        assert_eq!(quantization_bits("iq3_xs"), Some(3));
-        assert_eq!(quantization_bits("F16"), Some(16));
-        assert_eq!(quantization_bits("BF16"), Some(16));
-        assert_eq!(quantization_bits("gptq"), None);
-    }
-
-    #[test]
-    fn the_defaults_go_by_size_then_quantization_then_catalog_order() {
-        let catalog = Catalog::from_entries(vec![
-            spec("tiny-unknown", None, None),
-            spec("small-q4", Some("0.5B"), Some("Q4_K_M")),
-            spec("big-q4", Some("7B"), Some("Q4_K_M")),
-            spec("small-q8", Some("0.5B"), Some("Q8_0")),
-            spec("other-unknown", None, Some("Q8_0")),
-            spec("big-q4-again", Some("7B"), Some("Q4_0")),
-            spec("small-unquantized", Some("0.5B"), None),
-        ]);
+    fn the_defaults_go_by_size_then_bits_then_id() {
+        let models = vec![
+            installed("tiny-unknown", None, None, 1),
+            installed("small-q4", Some("0.5B"), Some("Q4_K_M"), 300_000_000),
+            installed("big-q4", Some("7B"), Some("Q4_K_M"), 4_000_000_000),
+            installed("small-q8", Some("0.5B"), Some("Q8_0"), 530_000_000),
+            installed("other-unknown", None, Some("Q8_0"), 1),
+            installed("big-q4-again", Some("7B"), Some("Q4_0"), 4_000_000_000),
+            installed("small-unsized", Some("0.5B"), None, 0),
+        ];
         assert_eq!(
-            default_priority(&catalog),
+            default_priority(&models),
             vec![
+                // Same size and bits: by id.
                 "big-q4",
                 "big-q4-again",
                 "small-q8",
                 "small-q4",
-                "small-unquantized",
+                "small-unsized",
                 // No size: after every sized one, then by bits.
                 "other-unknown",
                 "tiny-unknown",
@@ -360,12 +391,53 @@ mod tests {
     }
 
     #[test]
-    fn todays_catalog_puts_the_7b_model_first_and_echo_last() {
-        // The real built-in catalog (both entries have meta).
+    fn computed_bits_order_two_7b_models() {
+        // Both say "7B", but one file is bigger: more bits per weight.
+        let mut q6 = installed("b-q6", Some("7B"), None, 6_000_000_000);
+        let q4 = installed("a-q4", Some("7B"), None, 4_000_000_000);
+        assert_eq!(default_priority(&[q4.clone(), q6.clone()]), ["b-q6", "a-q4", "echo"]);
+        // Header facts beat the "7B" label.
+        q6.arch = Some(crate::hub::gguf::tests::qwen7b_arch());
+        assert!(q6.bits_per_weight().unwrap() > q4.bits_per_weight().unwrap());
+    }
+
+    #[test]
+    fn the_test_models_put_the_7b_first_and_echo_last() {
+        let models: Vec<InstalledModel> = test_models::all()
+            .iter()
+            .map(|t| InstalledModel {
+                arch: Some(t.arch.clone()),
+                ..installed(
+                    &t.spec.id,
+                    t.spec.meta.parameters.as_deref(),
+                    None,
+                    t.spec.source.size_bytes,
+                )
+            })
+            .collect();
         assert_eq!(
-            default_priority(&Catalog::builtin_only()),
+            default_priority(&models),
             vec!["qwen2.5-7b-instruct-q4_k_m", "qwen2.5-0.5b-instruct-q4_k_m", "echo"]
         );
+    }
+
+    #[test]
+    fn rows_that_disagree_use_the_one_with_facts_then_the_newest() {
+        let old = installed("m", Some("1B"), None, 1);
+        let mut new = installed("m", Some("2B"), None, 1);
+        new.row.installed_at = "2026-02-01T00:00:00Z".into();
+        new.row.display_name = "newer name".into();
+        let known = known_models(&[old.clone(), new.clone()], false);
+        assert_eq!(known, vec![("m".to_string(), "newer name".to_string())]);
+        assert_eq!(
+            by_model(&[old.clone(), new.clone()])[0].row.parameters.as_deref(),
+            Some("2B")
+        );
+        let with_facts = InstalledModel {
+            arch: Some(crate::hub::gguf::tests::qwen7b_arch()),
+            ..old
+        };
+        assert!(by_model(&[with_facts, new])[0].arch.is_some());
     }
 
     #[test]
@@ -385,10 +457,13 @@ mod tests {
     }
 
     #[test]
-    fn the_stored_list_round_trips_and_resets() {
+    fn the_stored_list_round_trips_hides_and_resets() {
         let db = crate::db::tests::memory_db();
         let alice = crate::db::tests::add_user(&db, "alice", "user");
-        let catalog = Catalog::from_entries(vec![spec("small", Some("0.5B"), None), spec("big", Some("7B"), None)]);
+        let both = vec![
+            installed("small", Some("0.5B"), None, 1),
+            installed("big", Some("7B"), None, 1),
+        ];
         db.blocking(|c| {
             let ids = |list: Vec<PriorityItem>| -> Vec<(String, bool)> {
                 list.into_iter().map(|i| (i.model, i.enabled)).collect()
@@ -396,17 +471,19 @@ mod tests {
             let pairs = |list: &[(&str, bool)]| -> Vec<(String, bool)> {
                 list.iter().map(|(m, e)| (m.to_string(), *e)).collect()
             };
+            let known = known_models(&both, true);
+            let known_ids: HashSet<String> = known.iter().map(|(id, _)| id.clone()).collect();
             assert_eq!(
-                ids(user_priority(c, &alice, &catalog, true)?),
+                ids(user_priority(c, &alice, &known)?),
                 pairs(&[("big", true), ("small", true), ("echo", true)])
             );
             assert_eq!(
-                ids(user_priority(c, &alice, &catalog, false)?),
+                ids(user_priority(c, &alice, &known_models(&both, false))?),
                 pairs(&[("big", true), ("small", true)]),
                 "echo only while it's on"
             );
-            save_priority(c, &alice, &pairs(&[("echo", true), ("small", false)]))?;
-            let list = user_priority(c, &alice, &catalog, true)?;
+            save_priority(c, &alice, &pairs(&[("echo", true), ("small", false)]), &known_ids)?;
+            let list = user_priority(c, &alice, &known)?;
             // "big" was left out: it keeps its default place, first.
             assert_eq!(list[0].model_name, "big name");
             assert_eq!(list[1].model_name, ECHO_NAME);
@@ -415,14 +492,24 @@ mod tests {
                 pairs(&[("big", true), ("echo", true), ("small", false)])
             );
             assert_eq!(enabled_models(&list), vec!["big", "echo"]);
-            save_priority(c, &alice, &pairs(&[("small", true), ("echo", false)]))?;
+
+            // "small" leaves every client: hidden, and a save keeps its row.
+            let only_big = known_models(&both[1..], true);
+            let only_big_ids: HashSet<String> = only_big.iter().map(|(id, _)| id.clone()).collect();
             assert_eq!(
-                ids(user_priority(c, &alice, &catalog, true)?),
-                pairs(&[("big", true), ("small", true), ("echo", false)])
+                ids(user_priority(c, &alice, &only_big)?),
+                pairs(&[("big", true), ("echo", true)])
             );
+            save_priority(c, &alice, &pairs(&[("echo", true), ("big", true)]), &only_big_ids)?;
+            // It comes back where it was, switched off as it was.
+            assert_eq!(
+                ids(user_priority(c, &alice, &known)?),
+                pairs(&[("echo", true), ("small", false), ("big", true)])
+            );
+
             reset_priority(c, &alice)?;
             assert_eq!(
-                ids(user_priority(c, &alice, &catalog, true)?),
+                ids(user_priority(c, &alice, &known)?),
                 pairs(&[("big", true), ("small", true), ("echo", true)])
             );
             Ok(())

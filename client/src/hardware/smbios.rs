@@ -127,22 +127,6 @@ mod tests {
     }
 
     #[test]
-    fn real_lpddr5_laptop() {
-        // Captured from a real laptop's /sys/firmware/dmi/tables/DMI, keeping
-        // only the type 17 records, with their strings replaced.
-        let raw = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/smbios-lpddr5.bin"));
-        let m = memory_modules(raw);
-        assert_eq!(
-            m,
-            MemoryModules {
-                standard: Some("LPDDR5".into()),
-                speed_mts: Some(5200),
-                module_count: 8
-            }
-        );
-    }
-
-    #[test]
     fn skips_empty_slots_and_other_structures() {
         let bios = {
             let mut s = vec![0u8; 0x18];

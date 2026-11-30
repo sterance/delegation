@@ -33,13 +33,13 @@ jobs:
       - name: Pins are valid
         run: cargo test -p delegation-client --lib runtime::tests::the_embedded_pins_are_valid
 
-      # The 0.5B model: the built-in catalog's first entry.
+      # The 0.5B test model, the first entry of server/test-models.json.
       - name: Test model
         id: model
         run: |
-          jq -r '.[0] | "TEST_MODEL_ID=\(.id)", "TEST_MODEL_URL=\(.url)", "TEST_MODEL_SHA256=\(.sha256)", "TEST_MODEL_SIZE_BYTES=\(.size_bytes)"' server/catalog/builtin.json | tee -a "$GITHUB_ENV"
+          jq -r '.[0] | "TEST_MODEL_ID=\(.id)", "TEST_MODEL_URL=\(.url)", "TEST_MODEL_SHA256=\(.sha256)", "TEST_MODEL_SIZE_BYTES=\(.size_bytes)"' server/test-models.json | tee -a "$GITHUB_ENV"
           echo "DELEGATION_SMOKE_DIR=$RUNNER_TEMP/smoke" >> "$GITHUB_ENV"
-          echo "sha256=$(jq -r '.[0].sha256' server/catalog/builtin.json)" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(jq -r '.[0].sha256' server/test-models.json)" >> "$GITHUB_OUTPUT"
 
       # Only the model is cached; the runtime is downloaded fresh every time,
       # so the pinned hash is really checked.

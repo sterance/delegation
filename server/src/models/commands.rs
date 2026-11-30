@@ -202,7 +202,8 @@ impl ModelCommands {
         command
     }
 
-    /// A `model_command_status` from connection `conn_id`.
+    /// A `model_command_status` from connection `conn_id`. Returns the
+    /// command if this status finished it.
     pub fn on_status(
         &self,
         conn_id: u64,
@@ -210,16 +211,16 @@ impl ModelCommands {
         state: CommandState,
         progress: Option<Progress>,
         error: Option<String>,
-    ) {
+    ) -> Option<TrackedCommand> {
         let mut inner = self.lock();
         let Some(command) = inner.get_mut(command_id) else {
             // A cancel's own status, or a command from before a restart.
             debug(|| format!("[models] status for unknown command {command_id}"));
-            return;
+            return None;
         };
         if command.conn_id != Some(conn_id) || command.state.is_final() {
             debug(|| format!("[models] ignored a late or misdirected status for {command_id}"));
-            return;
+            return None;
         }
         if progress.is_some() {
             command.progress = progress;
@@ -238,8 +239,10 @@ impl ModelCommands {
                 ));
             }
             command.finish(state, error);
+            Some(command.clone())
         } else {
             command.state = state;
+            None
         }
     }
 

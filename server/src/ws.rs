@@ -231,6 +231,9 @@ impl Session<'_> {
                 specs,
             }) => {
                 let specs_json = serde_json::to_string(&specs).unwrap_or_else(|_| "{}".into());
+                // Fit is judged against it while the connection lasts.
+                self.state.live.set_specs(client_id, self.conn.id, specs);
+                self.state.replies.scheduler().forget_fit(client_id);
                 log(format!(
                     "[info] {client_id} ({hostname}): {os}, client {client_version}"
                 ));
@@ -260,7 +263,7 @@ impl Session<'_> {
                         log(format!("[models] {client_id} ({}): {summary}", self.hostname));
                         self.last_inventory = Some(summary);
                     }
-                    self.state.live.set_inventory(client_id, self.conn.id, inventory);
+                    crate::models::on_inventory(self.state, client_id, self.conn.id, inventory);
                 }
                 Err(why) => log(format!("[models] ignored an inventory from {client_id}: {why}")),
             },
@@ -270,9 +273,13 @@ impl Session<'_> {
                 progress,
                 error,
             }) => {
-                self.state
-                    .model_commands
-                    .on_status(self.conn.id, &command_id, state, progress, error);
+                if let Some(finished) =
+                    self.state
+                        .model_commands
+                        .on_status(self.conn.id, &command_id, state, progress, error)
+                {
+                    crate::models::on_command_finished(self.state, &finished);
+                }
             }
             Ok(ClientMessage::ChatProgress { request_id, stage }) => {
                 debug(|| format!("[chat] {request_id}: {stage:?}"));

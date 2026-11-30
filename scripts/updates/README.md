@@ -26,7 +26,7 @@ from `rust-toolchain.toml`, Node from `frontend/.nvmrc`, the Windows build's
 Inno Setup from `installer/inno-setup-version`), so no update changes
 `.github/workflows/`.
 
-Not covered: the built-in catalog in `server/catalog/builtin.json` (data, not software).
+Not covered: the test models in `server/test-models.json` (data, not software).
 
 ## Setup
 
@@ -48,9 +48,7 @@ GITHUB_TOKEN=$(gh auth token) python3 ~/infra/updates/cli.py check llama-cpp --d
 Or the llama.cpp script directly: `python3 scripts/updates/llama_cpp.py
 --dry-run` takes hashes from the release API without downloading; add
 `--verify-downloads` to download and check every changed file as the
-weekly run does (several GB), and `--catalog <file>` (a
-`MODEL_CATALOG_PATH` file) to note which catalog models the new release
-makes installable (`min_runtime_version`).
+weekly run does (several GB).
 
 The llama.cpp check's tests run offline, in CI too:
 
@@ -83,7 +81,7 @@ To run the smoke test locally:
 
 ```sh
 export DELEGATION_SMOKE_DIR=/tmp/smoke
-eval "$(jq -r '.[0] | "TEST_MODEL_ID=\(.id)", "TEST_MODEL_URL=\(.url)", "TEST_MODEL_SHA256=\(.sha256)", "TEST_MODEL_SIZE_BYTES=\(.size_bytes)"' server/catalog/builtin.json | sed 's/^/export /')"
+eval "$(jq -r '.[0] | "TEST_MODEL_ID=\(.id)", "TEST_MODEL_URL=\(.url)", "TEST_MODEL_SHA256=\(.sha256)", "TEST_MODEL_SIZE_BYTES=\(.size_bytes)"' server/test-models.json | sed 's/^/export /')"
 cargo test -p delegation-client --lib smoke -- --ignored --nocapture
 ```
 

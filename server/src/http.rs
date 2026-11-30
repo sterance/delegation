@@ -66,6 +66,16 @@ impl ApiError {
         }
     }
 
+    /// 503 with a `Retry-After` header and `retry_after_secs` in the body:
+    /// an upstream the server depends on is asking it to wait.
+    pub fn unavailable(retry_after: Duration, message: impl Into<String>) -> Self {
+        ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
+            retry_after: Some(retry_after),
+        }
+    }
+
     /// "Try again in ..." for a 429.
     pub fn rate_limited(retry_after: Duration) -> Self {
         let secs = retry_after.as_secs().max(1);
@@ -88,7 +98,13 @@ impl From<anyhow::Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let mut response = (self.status, Json(serde_json::json!({ "error": self.message }))).into_response();
+        let body = match (self.status, self.retry_after) {
+            (StatusCode::SERVICE_UNAVAILABLE, Some(after)) => {
+                serde_json::json!({ "error": self.message, "retry_after_secs": after.as_secs().max(1) })
+            }
+            _ => serde_json::json!({ "error": self.message }),
+        };
+        let mut response = (self.status, Json(body)).into_response();
         if let Some(after) = self.retry_after {
             let secs = after.as_secs().max(1).to_string();
             if let Ok(value) = HeaderValue::from_str(&secs) {

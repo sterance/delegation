@@ -6,6 +6,7 @@ mod config;
 mod conversations;
 mod db;
 mod http;
+mod hub;
 mod jobs;
 mod live;
 mod metrics;
@@ -20,9 +21,10 @@ mod ws;
 use auth::Auth;
 use config::{ConfigFile, Settings};
 use db::Db;
+use hub::Hub;
 use live::Live;
-use models::catalog::Catalog;
 use models::commands::ModelCommands;
+use models::installed::Installed;
 use replies::ReplyRunner;
 use std::io::{BufRead, IsTerminal};
 use std::net::SocketAddr;
@@ -44,8 +46,10 @@ pub struct AppState {
     pub auth: Arc<Auth>,
     /// Every chat reply that hasn't ended, and through it the job queue.
     pub replies: Arc<ReplyRunner>,
-    /// The models clients may be told to install.
-    pub catalog: Arc<Catalog>,
+    /// What each client has installed, and where it came from.
+    pub installed: Arc<Installed>,
+    /// The Hugging Face Hub, cached.
+    pub hub: Arc<Hub>,
     /// Model commands sent to clients, recent ones included.
     pub model_commands: Arc<ModelCommands>,
 }
@@ -70,7 +74,10 @@ const USAGE: &str = "usage:
   delegation-server reset-admin-password    set a new password for the admin account
                                             (prompts, or reads one line from stdin)
   delegation-server backup [FILE]           write a consistent copy of the database
-                                            (VACUUM INTO), default next to it";
+                                            (VACUUM INTO), default next to it
+  delegation-server gguf-meta OWNER/NAME FILE [REVISION]
+                                            print a Hugging Face file's GGUF header facts
+                                            (the shape fit uses) as JSON";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -96,6 +103,9 @@ fn main() -> ExitCode {
             Some(settings) => backup(&settings, args.get(1).map(String::as_str)),
             None => ExitCode::FAILURE,
         },
+        Some("gguf-meta") if (3..=4).contains(&args.len()) => {
+            gguf_meta(&args[1], &args[2], args.get(3).map(String::as_str))
+        }
         Some("help" | "--help" | "-h") => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -200,6 +210,20 @@ async fn serve(settings: Settings) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Compiled in: a bad file is a bug in this build, so say so now.
+    let test_models = models::test_models::all();
+    log(format!("[models] {} test models compiled in", test_models.len()));
+    let installed = match Installed::load(&db) {
+        Ok(installed) => installed,
+        Err(e) => {
+            eprintln!("[{}] [db] couldn't load installed models: {e:#}", protocol::ts());
+            return ExitCode::FAILURE;
+        }
+    };
+    let hub = Arc::new(Hub::new(
+        Arc::new(hub::http::HttpHub::new(&settings.hub)),
+        settings.hub.clone(),
+    ));
     let settings = Arc::new(settings);
     let replies = ReplyRunner::new(
         db.clone(),
@@ -207,6 +231,7 @@ async fn serve(settings: Settings) -> ExitCode {
         settings.chat,
         settings.client.inference,
         settings.jobs,
+        installed.clone(),
     );
     // They wait for their clients to reconnect, up to their deadline.
     for job in recovered {
@@ -215,7 +240,8 @@ async fn serve(settings: Settings) -> ExitCode {
     let state = AppState {
         db,
         live,
-        catalog: Arc::new(Catalog::from_settings(&settings)),
+        installed,
+        hub,
         settings,
         auth,
         replies,
@@ -244,6 +270,7 @@ async fn serve(settings: Settings) -> ExitCode {
     tokio::spawn(flush_loop(state.clone()));
     tokio::spawn(cleanup_loop(state.clone()));
     tokio::spawn(backup_loop(state.settings.clone()));
+    tokio::spawn(models::installed::backfill_loop(state.clone()));
 
     // The built React dashboard (`npm run build` in frontend/). Default is
     // relative so it resolves both from the repo root natively and from
@@ -401,6 +428,9 @@ async fn cleanup_loop(state: AppState) {
     cleanup.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut retention = tokio::time::interval(RETENTION_INTERVAL);
     retention.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // At startup and daily.
+    let mut arch = tokio::time::interval(RETENTION_INTERVAL);
+    arch.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = cleanup.tick() => {
@@ -419,7 +449,9 @@ async fn cleanup_loop(state: AppState) {
                     Err(e) => log(format!("[cleanup] error: {e:#}")),
                 }
                 state.auth.prune();
+                state.hub.prune();
             }
+            _ = arch.tick() => models::installed::prune_arch(&state).await,
             _ = retention.tick() => {
                 let days = state.settings.chat.retention_days;
                 if days == 0 {
@@ -437,6 +469,47 @@ async fn cleanup_loop(state: AppState) {
 }
 
 // ---------------- CLI subcommands ----------------
+
+/// `delegation-server gguf-meta OWNER/NAME FILE [REVISION]`: reads a Hub
+/// file's GGUF header (the first few MB at most) and prints what fit uses.
+/// `HF_API_BASE` and `HF_TOKEN` from the environment apply; nothing else does.
+fn gguf_meta(repo: &str, file: &str, revision: Option<&str>) -> ExitCode {
+    use hub::HubSource;
+    if !hub::valid_repo(repo) || !hub::valid_file(file) || revision.is_some_and(|r| !hub::valid_revision(r)) {
+        eprintln!("usage: delegation-server gguf-meta OWNER/NAME FILE.gguf [40-HEX-REVISION]");
+        return ExitCode::FAILURE;
+    }
+    let settings = hub::HubSettings {
+        api_base: std::env::var("HF_API_BASE").unwrap_or_else(|_| "https://huggingface.co".into()),
+        token: std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty()),
+        cache_ttl: Duration::from_secs(1),
+        default_context: 8_192,
+        max_file_bytes: u64::MAX,
+        trusted_authors: Vec::new(),
+        request_timeout: Duration::from_secs(30),
+    };
+    let source = hub::http::HttpHub::new(&settings);
+    let result = (|| {
+        let (repo, revision) = match revision {
+            Some(rev) => (repo.to_string(), rev.to_string()),
+            None => {
+                let info = source.repo(repo)?;
+                (info.meta.id, info.revision)
+            }
+        };
+        source.header(&repo, &revision, file)
+    })();
+    match result {
+        Ok(arch) => {
+            println!("{}", serde_json::to_string_pretty(&arch).unwrap_or_default());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
 /// `delegation-server reset-admin-password`, e.g. through
 /// `docker compose exec delegation-server delegation-server reset-admin-password`.

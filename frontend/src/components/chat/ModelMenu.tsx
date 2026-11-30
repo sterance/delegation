@@ -82,7 +82,8 @@ function PriorityRow({ item, onToggle }: { item: PriorityItem; onToggle: (enable
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
     id: item.model,
   })
-  const state = !item.offered ? 'not on your clients' : item.free ? 'free now' : 'busy'
+  const fit = item.best_fit === 'cpu' ? ' · CPU only' : item.best_fit === 'partial' ? ' · partly on GPU' : ''
+  const state = !item.offered ? 'not on your clients' : `${item.free ? 'free now' : 'busy'}${fit}`
   return (
     <ListItem
       ref={setNodeRef}

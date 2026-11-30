@@ -21,6 +21,9 @@ uuid = { version = "1", features = ["v4"] }
 argon2 = { version = "0.5", features = ["std"] }
 sha2 = "0.11"
 rpassword = "7"
+# The Hugging Face Hub. Blocking, run on the blocking pool; rustls with bundled roots,
+# as the Linux client already uses (no new TLS stack).
+ureq = { version = "2", default-features = false, features = ["json", "tls"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

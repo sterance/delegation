@@ -121,7 +121,60 @@ pub const MIGRATIONS: &[Migration] = &[
         rebuilds_tables: true,
         apply: |tx| sql(tx, V4_AUTO),
     },
+    Migration {
+        version: 5,
+        name: "client_models and hf_repo_arch",
+        // Only adds tables: the version-4 build still runs against it.
+        min_compatible: 4,
+        rebuilds_tables: false,
+        apply: |tx| sql(tx, V5_CLIENT_MODELS),
+    },
 ];
+
+/// Version 5: models come from the Hugging Face Hub, per client.
+/// `client_models` records where each installed model came from;
+/// `hf_repo_arch` caches GGUF header facts per repo commit.
+const V5_CLIENT_MODELS: &str = r#"
+        -- Models on each client: one row per installed (or installing) model.
+        -- The client's inventory decides whether a model is there; this table adds
+        -- where it came from, so the server can size it, name it while the client is
+        -- offline, and keep it in the owner's Auto list.
+        CREATE TABLE client_models (
+          client_id        TEXT NOT NULL REFERENCES clients(client_id) ON DELETE CASCADE,
+          model_id         TEXT NOT NULL,
+          display_name     TEXT NOT NULL,
+          repo             TEXT,             -- NULL: unknown origin
+          file             TEXT,
+          revision         TEXT,             -- 40-hex commit it was pinned to
+          sha256           TEXT,
+          size_bytes       INTEGER NOT NULL,
+          parameters       TEXT,             -- "7.6B"
+          parameter_count  INTEGER,
+          quantization     TEXT,             -- "Q4_K_M"
+          context_length   INTEGER,          -- what the pull asked for
+          installed_by     TEXT REFERENCES users(id) ON DELETE SET NULL,
+          installed_at     TEXT NOT NULL,
+          last_seen_at     TEXT,             -- last inventory that listed it
+          PRIMARY KEY (client_id, model_id)
+        );
+
+        -- GGUF header facts, per repo commit. A Hub cache: immutable per revision.
+        CREATE TABLE hf_repo_arch (
+          repo              TEXT NOT NULL,
+          revision          TEXT NOT NULL,
+          architecture      TEXT NOT NULL,
+          parameter_count   INTEGER,
+          block_count       INTEGER NOT NULL,
+          head_count        INTEGER NOT NULL,
+          head_count_kv     INTEGER NOT NULL,
+          embedding_length  INTEGER NOT NULL,
+          key_length        INTEGER,
+          value_length      INTEGER,
+          context_length    INTEGER,
+          fetched_at        TEXT NOT NULL,
+          PRIMARY KEY (repo, revision)
+        );
+        "#;
 
 /// Version 4: Auto targets. `jobs` is rebuilt so `target_kind` accepts
 /// `'auto'`, `model` may be NULL (an auto job's model is chosen at each
@@ -937,7 +990,7 @@ mod tests {
         };
         assert_eq!(before.len(), 2);
 
-        let conn = open_with(&path, MIGRATIONS, 3).unwrap();
+        let conn = open_with(&path, &MIGRATIONS[..4], 3).unwrap();
         assert_eq!(version(&conn), 4);
         assert_eq!(dump(&conn), before, "every row, every column");
         assert_eq!(count(&conn, "job_attempts"), 1);
@@ -984,6 +1037,37 @@ mod tests {
         assert!(err.contains(&backup.display().to_string()), "{err}");
         let copy = Connection::open(&backup).unwrap();
         assert_eq!(version(&copy), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_5_adds_client_models_and_a_version_4_build_still_runs() {
+        let dir = temp_dir("client-models");
+        let path = dir.join("delegation.db").to_string_lossy().into_owned();
+        let conn = open_with(&path, &MIGRATIONS[..4], 3).unwrap();
+        fill_v1(&conn);
+        drop(conn);
+        let conn = open_with(&path, MIGRATIONS, 3).unwrap();
+        assert_eq!(version(&conn), 5);
+        conn.execute_batch(
+            "INSERT INTO client_models (client_id, model_id, display_name, size_bytes, installed_by, installed_at)
+               VALUES ('c1', 'm', 'M', 10, 'u2', 't');
+             INSERT INTO hf_repo_arch (repo, revision, architecture, block_count, head_count, head_count_kv,
+               embedding_length, fetched_at) VALUES ('a/b', 'r', 'qwen2', 1, 1, 1, 1, 't');",
+        )
+        .unwrap();
+        // Deleting the installer keeps the row; deleting the client drops it.
+        conn.execute("DELETE FROM users WHERE id = 'u2'", []).unwrap();
+        let by: Option<String> = conn
+            .query_row("SELECT installed_by FROM client_models", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(by, None);
+        conn.execute("DELETE FROM clients WHERE client_id = 'c1'", []).unwrap();
+        assert_eq!(count(&conn, "client_models"), 0);
+        // Additive: the previous build still opens it.
+        assert_eq!(MIGRATIONS[4].min_compatible, MIGRATIONS[3].min_compatible);
+        drop(conn);
+        assert!(open_with(&path, &MIGRATIONS[..4], 3).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

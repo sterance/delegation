@@ -22,6 +22,11 @@ pub struct Candidate {
     pub busy_with_another_model: bool,
     /// When its last attempt ended. None: not since the server started.
     pub last_finished: Option<Instant>,
+    /// How well the model fits here: 0 on the GPU (or unknown), 1 partly,
+    /// 2 CPU only or probably too big (`FitLevel::tier`). Nothing is
+    /// excluded for it: the estimate can be wrong, and the client is the one
+    /// that refuses. Always 0 for pinned jobs.
+    pub fit_tier: u8,
 }
 
 /// Warm models first: a loaded one answers in seconds, a cold one can take
@@ -44,9 +49,10 @@ fn warmth(state: ModelState) -> Option<u8> {
 /// 1. not `avoid` (the client that just lost this job), unless it's the
 ///    only eligible one: it may have reconnected, but whatever lost the job
 ///    there may happen again;
-/// 2. the model already loaded, then loading, then merely available;
-/// 3. fewest active attempts;
-/// 4. idle longest (spreads the load), then `client_id`, so the choice is
+/// 2. the best fit tier: a cold GPU beats a warm CPU;
+/// 3. the model already loaded, then loading, then merely available;
+/// 4. fewest active attempts;
+/// 5. idle longest (spreads the load), then `client_id`, so the choice is
 ///    deterministic.
 pub fn pick<'a>(avoid: Option<&str>, max_concurrent: usize, candidates: &'a [Candidate]) -> Option<&'a str> {
     candidates
@@ -57,6 +63,7 @@ pub fn pick<'a>(avoid: Option<&str>, max_concurrent: usize, candidates: &'a [Can
             let avoided = |c: &Candidate| avoid == Some(c.client_id.as_str());
             avoided(a)
                 .cmp(&avoided(b))
+                .then(a.fit_tier.cmp(&b.fit_tier))
                 .then(a_warmth.cmp(b_warmth))
                 .then(a.active.cmp(&b.active))
                 // None (never used) sorts before any time: idle longest.
@@ -66,12 +73,16 @@ pub fn pick<'a>(avoid: Option<&str>, max_concurrent: usize, candidates: &'a [Can
         .map(|(c, _)| c.client_id.as_str())
 }
 
-/// The model and client to place an Auto job on: the first of `models`
-/// (best first) that has an eligible client free right now, and on it the
-/// client [`pick`] would choose. Capability comes before warmth: a cold
-/// client with a better model beats a warm one with a worse model. If none
-/// is free, None, and the job waits; it takes the first that frees up,
-/// whichever it is ("the best available now", not "wait for the best").
+/// The model and client to place an Auto job on, in up to three passes. In
+/// pass *t* it walks `models` (best first) considering only candidates with
+/// `fit_tier <= t`, and takes the first model that has one free right now,
+/// on the client [`pick`] would choose among them. So a smaller model that
+/// fits a GPU beats a bigger one that would only run on a CPU, and the CPU
+/// is used only when nothing better is free. Within a pass, capability
+/// comes before warmth: a cold client with a better model beats a warm one
+/// with a worse model. If none is free, None, and the job waits; it takes
+/// the first that frees up, whichever it is ("the best available now", not
+/// "wait for the best").
 ///
 /// `by_model` has, for each model, the clients the job may use, each
 /// described for that model. A pool job is the same call with one model.
@@ -81,9 +92,15 @@ pub fn pick_auto<'a>(
     models: &'a [String],
     by_model: &'a HashMap<String, Vec<Candidate>>,
 ) -> Option<(&'a str, &'a str)> {
-    models.iter().find_map(|model| {
-        let candidates = by_model.get(model)?;
-        pick(avoid, max_concurrent, candidates).map(|client| (model.as_str(), client))
+    (0..=2u8).find_map(|tier| {
+        models.iter().find_map(|model| {
+            let candidates = by_model.get(model)?;
+            let within: Vec<Candidate> = candidates.iter().filter(|c| c.fit_tier <= tier).cloned().collect();
+            let client = pick(avoid, max_concurrent, &within)?;
+            // Hand back the caller's own string, not the copy's.
+            let client = candidates.iter().find(|c| c.client_id == client)?;
+            Some((model.as_str(), client.client_id.as_str()))
+        })
     })
 }
 
@@ -100,6 +117,7 @@ mod tests {
             active: 0,
             busy_with_another_model: false,
             last_finished: None,
+            fit_tier: 0,
         }
     }
 
@@ -296,6 +314,78 @@ mod tests {
         assert_eq!(
             pick_auto(None, 1, &models(&["gone", "small"]), &by_model),
             Some(("small", "mine"))
+        );
+    }
+
+    fn tiered(id: &str, state: ModelState, fit_tier: u8) -> Candidate {
+        Candidate {
+            fit_tier,
+            ..candidate(id, state)
+        }
+    }
+
+    #[test]
+    fn a_cold_gpu_beats_a_warm_cpu_and_warmth_decides_within_a_tier() {
+        let cold_gpu = tiered("gpu", ModelState::Available, 0);
+        let warm_cpu = tiered("cpu", ModelState::Loaded, 2);
+        assert_eq!(pick(None, 1, &[warm_cpu.clone(), cold_gpu.clone()]), Some("gpu"));
+        let warm_gpu = tiered("gpu2", ModelState::Loaded, 0);
+        assert_eq!(pick(None, 1, &[cold_gpu, warm_gpu, warm_cpu]), Some("gpu2"));
+    }
+
+    #[test]
+    fn auto_prefers_a_smaller_model_that_fits_a_gpu() {
+        // `big` is only on the laptop, which would run it on its CPU;
+        // `small` fits the laptop's GPU.
+        let by_model = HashMap::from([
+            ("big".to_string(), vec![tiered("laptop", ModelState::Available, 2)]),
+            ("small".to_string(), vec![tiered("laptop", ModelState::Available, 0)]),
+        ]);
+        assert_eq!(
+            pick_auto(None, 1, &models(&["big", "small"]), &by_model),
+            Some(("small", "laptop"))
+        );
+    }
+
+    #[test]
+    fn auto_with_the_gpu_busy_takes_the_small_model_not_the_cpu() {
+        // `big` is busy on the desktop's GPU, free on the laptop's CPU;
+        // `small` is free on the laptop's GPU.
+        let by_model = HashMap::from([
+            (
+                "big".to_string(),
+                vec![
+                    Candidate {
+                        active: 1,
+                        ..tiered("desktop", ModelState::Loaded, 0)
+                    },
+                    tiered("laptop", ModelState::Available, 2),
+                ],
+            ),
+            ("small".to_string(), vec![tiered("laptop", ModelState::Available, 0)]),
+        ]);
+        assert_eq!(
+            pick_auto(None, 1, &models(&["big", "small"]), &by_model),
+            Some(("small", "laptop"))
+        );
+    }
+
+    #[test]
+    fn auto_uses_tier_2_when_tiers_0_and_1_are_busy() {
+        let busy = |id: &str, tier: u8| Candidate {
+            active: 1,
+            ..tiered(id, ModelState::Loaded, tier)
+        };
+        let by_model = HashMap::from([
+            (
+                "big".to_string(),
+                vec![busy("desktop", 0), tiered("laptop", ModelState::Available, 2)],
+            ),
+            ("small".to_string(), vec![busy("tablet", 1)]),
+        ]);
+        assert_eq!(
+            pick_auto(None, 1, &models(&["big", "small"]), &by_model),
+            Some(("big", "laptop"))
         );
     }
 }

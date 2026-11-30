@@ -4,9 +4,11 @@
 use crate::auth::Auth;
 use crate::config::Settings;
 use crate::conversations::MessageStatus;
+use crate::hub::gguf::ArchInfo;
+use crate::hub::{Hub, HubError, HubSource, RepoInfo, RepoMeta, SortKey, TreeFile, UpstreamPage, UpstreamQuery};
 use crate::live::{ConnHandle, Live};
-use crate::models::catalog::Catalog;
 use crate::models::commands::ModelCommands;
+use crate::models::installed::Installed;
 use crate::replies::{ChatEvent, ReplyRunner};
 use crate::{db, routes, AppState};
 use axum::{
@@ -21,7 +23,8 @@ use protocol::{
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tower::ServiceExt;
 
@@ -65,6 +68,224 @@ struct TestApp {
     state: AppState,
     app: Router,
     setup_token: String,
+    hub: Arc<FakeHub>,
+}
+
+// ---------------- a fake Hugging Face ----------------
+
+/// The 7B test model's repo, as the fixture has it.
+const BARTOWSKI_7B: &str = "bartowski/Qwen2.5-7B-Instruct-GGUF";
+const BARTOWSKI_REV: &str = "8911e8a47f92bac19d6f5c64a2e2095bd2f7d031";
+const Q6_K: &str = "Qwen2.5-7B-Instruct-Q6_K.gguf";
+const Q6_K_SHA: &str = "9c4a3a8e7b0b2d1f5e6a7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b";
+const Q6_K_SIZE: u64 = 6_254_199_744;
+
+struct FakeRepo {
+    meta: RepoMeta,
+    revision: String,
+    files: Vec<TreeFile>,
+    /// Other commits' trees.
+    older: Vec<(String, Vec<TreeFile>)>,
+    arch: Option<ArchInfo>,
+}
+
+/// Repos defined in code. Counts every call, so tests can tell whether
+/// the Hub was asked at all.
+#[derive(Default)]
+struct FakeHub {
+    repos: Mutex<Vec<FakeRepo>>,
+    calls: AtomicUsize,
+    header_calls: AtomicUsize,
+    /// The queries search was asked, in order.
+    searches: Mutex<Vec<UpstreamQuery>>,
+    /// Repos per search page.
+    page_size: Mutex<Option<usize>>,
+    /// Answer everything with a 429 and this Retry-After.
+    rate_limited: Mutex<Option<Duration>>,
+}
+
+fn lfs(path: &str, size: u64, sha: &str) -> TreeFile {
+    TreeFile {
+        path: path.into(),
+        size,
+        lfs_oid: Some(sha.into()),
+    }
+}
+
+fn fake_meta(id: &str, author: &str, params: Option<u64>, extra: Value) -> RepoMeta {
+    let mut v = json!({
+        "id": id,
+        "author": author,
+        "gated": false,
+        "downloads": 1000,
+        "likes": 10,
+        "lastModified": "2026-01-01T00:00:00.000Z",
+        "createdAt": "2025-01-01T00:00:00.000Z",
+        "tags": ["gguf", "license:apache-2.0"],
+        "gguf": { "total": params, "architecture": "qwen2", "context_length": 32768 },
+    });
+    for (k, val) in extra.as_object().unwrap() {
+        v[k] = val.clone();
+    }
+    serde_json::from_value(v).unwrap()
+}
+
+impl FakeHub {
+    fn with_defaults() -> FakeHub {
+        let hub = FakeHub::default();
+        let bartowski = fake_meta(
+            BARTOWSKI_7B,
+            "bartowski",
+            Some(7_615_616_512),
+            json!({ "tags": ["gguf", "base_model:Qwen/Qwen2.5-7B-Instruct", "license:apache-2.0"] }),
+        );
+        let test_7b = &crate::models::test_models::all()[1];
+        hub.add(FakeRepo {
+            meta: bartowski,
+            revision: BARTOWSKI_REV.into(),
+            files: vec![
+                lfs(
+                    "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+                    test_7b.spec.source.size_bytes,
+                    &test_7b.spec.source.sha256,
+                ),
+                lfs(Q6_K, Q6_K_SIZE, Q6_K_SHA),
+                lfs(
+                    "Qwen2.5-7B-Instruct-Q8_0-00001-of-00002.gguf",
+                    4_000_000_000,
+                    &"cd".repeat(32),
+                ),
+                TreeFile {
+                    path: "README.md".into(),
+                    size: 100,
+                    lfs_oid: None,
+                },
+            ],
+            older: vec![("1".repeat(40), vec![lfs(Q6_K, Q6_K_SIZE - 1, &"ef".repeat(32))])],
+            arch: Some(crate::hub::gguf::tests::qwen7b_arch()),
+        });
+        hub.add(FakeRepo {
+            meta: fake_meta("acme/Tiny-Qwen-GGUF", "acme", Some(500_000_000), json!({})),
+            revision: "2".repeat(40),
+            files: vec![lfs("tiny-Q8_0.gguf", 530_000_000, &"aa".repeat(32))],
+            older: vec![],
+            arch: None,
+        });
+        hub.add(FakeRepo {
+            meta: fake_meta(
+                "Qwen/Qwen2.5-32B-Instruct-GGUF",
+                "Qwen",
+                Some(32_763_876_352),
+                json!({}),
+            ),
+            revision: "3".repeat(40),
+            files: vec![lfs(
+                "qwen2.5-32b-instruct-q4_k_m.gguf",
+                19_851_336_256,
+                &"bb".repeat(32),
+            )],
+            older: vec![],
+            arch: None,
+        });
+        hub.add(FakeRepo {
+            meta: fake_meta(
+                "meta/Secret-GGUF",
+                "meta",
+                Some(1_000_000_000),
+                json!({ "gated": "manual" }),
+            ),
+            revision: "4".repeat(40),
+            files: vec![lfs("secret-Q4_K_M.gguf", 10, &"cc".repeat(32))],
+            older: vec![],
+            arch: None,
+        });
+        hub
+    }
+
+    fn add(&self, mut repo: FakeRepo) {
+        repo.meta.sha = Some(repo.revision.clone());
+        self.repos.lock().unwrap().push(repo);
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn call(&self) -> Result<(), HubError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        match *self.rate_limited.lock().unwrap() {
+            Some(after) => Err(HubError::RateLimited(after)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl HubSource for FakeHub {
+    fn search(&self, q: &UpstreamQuery) -> Result<UpstreamPage, HubError> {
+        self.call()?;
+        self.searches.lock().unwrap().push(q.clone());
+        let needle = q.search.to_lowercase();
+        let all: Vec<RepoMeta> = self
+            .repos
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.meta.id.to_lowercase().contains(&needle))
+            .map(|r| r.meta.clone())
+            .collect();
+        let size = self.page_size.lock().unwrap().unwrap_or(100);
+        let start: usize = q
+            .cursor
+            .as_deref()
+            .map_or(0, |c| c.strip_prefix('p').unwrap().parse().unwrap());
+        let end = (start + size).min(all.len());
+        Ok(UpstreamPage {
+            repos: all[start..end].to_vec(),
+            next_cursor: (end < all.len()).then(|| format!("p{end}")),
+        })
+    }
+
+    fn repo(&self, repo: &str) -> Result<RepoInfo, HubError> {
+        self.call()?;
+        let repos = self.repos.lock().unwrap();
+        let r = repos
+            .iter()
+            .find(|r| r.meta.id.eq_ignore_ascii_case(repo))
+            .ok_or(HubError::NotFound)?;
+        Ok(RepoInfo {
+            meta: r.meta.clone(),
+            revision: r.revision.clone(),
+            files: r.files.clone(),
+        })
+    }
+
+    fn tree(&self, repo: &str, revision: &str) -> Result<Vec<TreeFile>, HubError> {
+        self.call()?;
+        let repos = self.repos.lock().unwrap();
+        let r = repos
+            .iter()
+            .find(|r| r.meta.id.eq_ignore_ascii_case(repo))
+            .ok_or(HubError::NotFound)?;
+        if r.revision == revision {
+            return Ok(r.files.clone());
+        }
+        r.older
+            .iter()
+            .find(|(rev, _)| rev == revision)
+            .map(|(_, files)| files.clone())
+            .ok_or(HubError::NotFound)
+    }
+
+    fn header(&self, repo: &str, _revision: &str, _file: &str) -> Result<ArchInfo, HubError> {
+        self.call()?;
+        self.header_calls.fetch_add(1, Ordering::SeqCst);
+        let repos = self.repos.lock().unwrap();
+        repos
+            .iter()
+            .find(|r| r.meta.id.eq_ignore_ascii_case(repo))
+            .and_then(|r| r.arch.clone())
+            .ok_or_else(|| HubError::Upstream("no header".into()))
+    }
 }
 
 async fn test_app(extra: &[(&str, &str)]) -> TestApp {
@@ -87,20 +308,25 @@ fn start(db: db::Db, settings: Settings) -> TestApp {
     let live = Arc::new(Live::new(settings.metrics));
     let auth = Arc::new(Auth::new(&settings).unwrap());
     let settings = Arc::new(settings);
+    let installed = Installed::load(&db).unwrap();
     let replies = ReplyRunner::new(
         db.clone(),
         live.clone(),
         settings.chat,
         settings.client.inference,
         settings.jobs,
+        installed.clone(),
     );
     for job in recovered.queued {
         replies.submit(job);
     }
+    let fake = Arc::new(FakeHub::with_defaults());
+    let hub = Arc::new(Hub::new(fake.clone(), settings.hub.clone()));
     let state = AppState {
         db,
         live,
-        catalog: Arc::new(Catalog::from_settings(&settings)),
+        installed,
+        hub,
         settings,
         auth,
         replies,
@@ -111,6 +337,7 @@ fn start(db: db::Db, settings: Settings) -> TestApp {
         app: routes::app(state.clone()),
         state,
         setup_token,
+        hub: fake,
     }
 }
 
@@ -300,7 +527,15 @@ impl TestApp {
     /// Connects a fake client reporting these models.
     fn connect_with(&self, client_id: &str, models: Vec<LocalModel>) -> ConnHandle {
         let conn = self.state.live.register(client_id);
-        self.state.live.set_inventory(
+        self.report(client_id, &conn, models);
+        conn
+    }
+
+    /// A new inventory from a connected fake client, as the WebSocket loop
+    /// handles it.
+    fn report(&self, client_id: &str, conn: &ConnHandle, models: Vec<LocalModel>) {
+        crate::models::on_inventory(
+            &self.state,
             client_id,
             conn.id,
             Inventory {
@@ -312,7 +547,6 @@ impl TestApp {
                 runtimes: vec![],
             },
         );
-        conn
     }
 }
 
@@ -2756,12 +2990,21 @@ async fn next_command(conn: &mut ConnHandle) -> (String, ModelCommandKind) {
     }
 }
 
-/// The built-in catalog's small model.
+/// The two test models.
 const TEST_MODEL: &str = "qwen2.5-0.5b-instruct-q4_k_m";
 const BIG_MODEL: &str = "qwen2.5-7b-instruct-q4_k_m";
 
+fn hub_install(repo: &str, file: &str) -> Value {
+    json!({ "repo": repo, "file": file })
+}
+
+/// The id a Hub file gets.
+fn hub_id(repo: &str, file: &str) -> String {
+    crate::models::ids::model_id_for(repo, file).unwrap()
+}
+
 #[tokio::test]
-async fn installing_needs_manage_and_takes_catalog_ids_only() {
+async fn installing_from_the_hub_needs_manage_and_pins_the_file() {
     let app = test_app(&[]).await;
     let admin = app.setup_admin().await;
     let alice = app.signup("alice").await;
@@ -2770,9 +3013,10 @@ async fn installing_needs_manage_and_takes_catalog_ids_only() {
     let b1 = app.enroll(&bob, "bob-pc").await;
     let mut a_conn = app.connect(&a1);
     let mut b_conn = app.connect(&b1);
+    let q6 = hub_id(BARTOWSKI_7B, Q6_K);
+    let install = hub_install(BARTOWSKI_7B, Q6_K);
 
     // Bob's client is invisible to Alice: 404 for every models endpoint.
-    let install = json!({ "catalog_id": TEST_MODEL });
     assert_eq!(
         app.get(&format!("/api/clients/{b1}/models"), &alice).await.status,
         StatusCode::NOT_FOUND
@@ -2781,9 +3025,7 @@ async fn installing_needs_manage_and_takes_catalog_ids_only() {
         .post(&format!("/api/clients/{b1}/models"), Some(&alice), install.clone())
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
-    let r = app
-        .delete(&format!("/api/clients/{b1}/models/{TEST_MODEL}"), &alice)
-        .await;
+    let r = app.delete(&format!("/api/clients/{b1}/models/{q6}"), &alice).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     let r = app
         .post(
@@ -2795,48 +3037,66 @@ async fn installing_needs_manage_and_takes_catalog_ids_only() {
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert!(b_conn.outbound.try_recv().is_err(), "nothing reached Bob's client");
 
-    // The browser can't name a URL or hash, only a catalog id.
+    // The browser can't name a URL or hash, and the old ids-only body is gone.
+    let install_path = format!("/api/clients/{a1}/models");
+    for (body, expect) in [
+        (json!({ "catalog_id": TEST_MODEL }), "send repo and file"),
+        (
+            json!({ "repo": BARTOWSKI_7B, "file": Q6_K, "url": "https://evil.example/x.gguf" }),
+            "unknown field",
+        ),
+        (json!({ "repo": "../x", "file": Q6_K }), "repository name"),
+        (json!({ "repo": "a/%2F", "file": Q6_K }), "repository name"),
+        (json!({ "repo": BARTOWSKI_7B, "file": "dir/x.gguf" }), ".gguf file name"),
+        (
+            json!({ "repo": BARTOWSKI_7B, "file": Q6_K, "revision": "main" }),
+            "commit SHA",
+        ),
+        (json!({ "repo": BARTOWSKI_7B }), "repo and file"),
+        (
+            json!({ "repo": BARTOWSKI_7B, "file": Q6_K, "test_model": TEST_MODEL }),
+            "not both",
+        ),
+    ] {
+        let r = app.post(&install_path, Some(&alice), body.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {:?}", r.json);
+        assert!(r.error().contains(expect), "{body}: {}", r.error());
+    }
+    assert_eq!(app.hub.calls(), 0, "all refused before any upstream call");
+    // Gated: 404. A split file: 400 with its reason. A missing file: 400.
     let r = app
         .post(
-            &format!("/api/clients/{a1}/models"),
+            &install_path,
             Some(&alice),
-            json!({ "catalog_id": TEST_MODEL, "url": "https://evil.example/x.gguf" }),
+            hub_install("meta/Secret-GGUF", "secret-Q4_K_M.gguf"),
         )
         .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{:?}", r.json);
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.json);
+    assert_eq!(r.error(), "This repository isn't publicly downloadable.");
     let r = app
         .post(
-            &format!("/api/clients/{a1}/models"),
+            &install_path,
             Some(&alice),
-            json!({ "catalog_id": "nope" }),
+            hub_install(BARTOWSKI_7B, "Qwen2.5-7B-Instruct-Q8_0-00001-of-00002.gguf"),
         )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.error(), "Split into parts: not supported yet");
+    let r = app
+        .post(&install_path, Some(&alice), hub_install(BARTOWSKI_7B, "nope.gguf"))
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(a_conn.outbound.try_recv().is_err());
 
-    let catalog = app.get("/api/models/catalog", &alice).await.json;
-    let catalog = catalog.as_array().unwrap();
-    assert_eq!(catalog.len(), 2);
-    assert_eq!(
-        (&catalog[0]["id"], &catalog[1]["id"]),
-        (&json!(TEST_MODEL), &json!(BIG_MODEL))
-    );
-    for (entry, parameters) in catalog.iter().zip(["0.5B", "7B"]) {
-        assert_eq!(entry["meta"]["parameters"], parameters);
-        assert_eq!(entry["meta"]["quantization"], "Q4_K_M");
-        assert!(
-            entry["hf"]["repo"].is_string() && entry["hf"]["file"].is_string(),
-            "{entry}"
-        );
-        for secret in ["url", "sha256", "source"] {
-            assert!(entry.get(secret).is_none(), "{secret} in {entry}");
-        }
-        assert!(!entry.to_string().contains("sha256") && !entry.to_string().contains("resolve/"));
-    }
-
-    // Alice installs on her own client: the pull carries the catalog's source.
+    // Alice installs on her own client: the pull is pinned to the commit,
+    // with the tree's SHA-256 and size, and named from the repo. The repo is
+    // matched case-insensitively and stored canonically.
     let r = app
-        .post(&format!("/api/clients/{a1}/models"), Some(&alice), install.clone())
+        .post(
+            &install_path,
+            Some(&alice),
+            hub_install(&BARTOWSKI_7B.to_lowercase(), Q6_K),
+        )
         .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{:?}", r.json);
     assert_eq!(
@@ -2848,12 +3108,38 @@ async fn installing_needs_manage_and_takes_catalog_ids_only() {
     let ModelCommandKind::Pull { model: spec } = command else {
         panic!("expected a pull")
     };
-    assert_eq!(&spec, app.state.catalog.get(TEST_MODEL).unwrap());
-    assert_eq!(spec, crate::models::catalog::builtin()[0].spec);
+    assert_eq!(spec.id, q6);
+    assert_eq!(spec.display_name, "Qwen2.5-7B-Instruct (Q6_K) · bartowski");
+    assert_eq!(
+        spec.source.url,
+        format!("https://huggingface.co/{BARTOWSKI_7B}/resolve/{BARTOWSKI_REV}/{Q6_K}")
+    );
+    assert_eq!(
+        (spec.source.sha256.as_str(), spec.source.size_bytes),
+        (Q6_K_SHA, Q6_K_SIZE)
+    );
+    assert_eq!(spec.context_length, Some(8_192), "min(32768, HF_DEFAULT_CONTEXT)");
+    assert_eq!(
+        (
+            spec.meta.family.as_deref(),
+            spec.meta.parameters.as_deref(),
+            spec.meta.quantization.as_deref()
+        ),
+        (Some("qwen2"), Some("7.6B"), Some("Q6_K"))
+    );
+    assert_eq!(spec.min_runtime_version, None);
+    // The row is there before the client says anything.
+    let row = app.state.installed.get(&a1, &q6).unwrap();
+    assert_eq!(
+        (
+            row.row.repo.as_deref(),
+            row.row.revision.as_deref(),
+            row.row.parameter_count
+        ),
+        (Some(BARTOWSKI_7B), Some(BARTOWSKI_REV), Some(7_615_616_512))
+    );
     // Asking again while it runs is the same command.
-    let again = app
-        .post(&format!("/api/clients/{a1}/models"), Some(&alice), install.clone())
-        .await;
+    let again = app.post(&install_path, Some(&alice), install.clone()).await;
     assert_eq!(again.json["command_id"], command_id);
     assert!(a_conn.outbound.try_recv().is_err());
 
@@ -2875,6 +3161,23 @@ async fn installing_needs_manage_and_takes_catalog_ids_only() {
     let pulls = &clients["clients"][0]["models"]["active_pulls"];
     assert_eq!(pulls[0]["command_id"], command_id);
     assert_eq!(pulls[0]["progress"]["total_bytes"], 100);
+
+    // Downloading: the card shows where it comes from.
+    app.report(
+        &a1,
+        &a_conn,
+        vec![
+            model("echo", Backend::Echo, ModelState::Loaded),
+            model(&q6, Backend::LlamaCpp, ModelState::Downloading),
+        ],
+    );
+    let detail = app.get(&format!("/api/clients/{a1}/models"), &alice).await.json;
+    assert_eq!(ids_of(&detail["models"], "id"), vec!["echo".to_string(), q6.clone()]);
+    assert_eq!(
+        detail["models"][1]["source"],
+        json!({ "repo": BARTOWSKI_7B, "file": Q6_K, "revision": BARTOWSKI_REV })
+    );
+    assert_eq!(detail["models"][0]["source"], Value::Null);
 
     // Cancel sends a cancel naming the pull.
     let r = app
@@ -2905,13 +3208,9 @@ async fn installing_needs_manage_and_takes_catalog_ids_only() {
     assert_eq!(r.status, StatusCode::CONFLICT, "a finished pull can't be cancelled");
 
     // Delete goes out as a delete; echo is built in.
-    let r = app
-        .delete(&format!("/api/clients/{a1}/models/{TEST_MODEL}"), &alice)
-        .await;
+    let r = app.delete(&format!("/api/clients/{a1}/models/{q6}"), &alice).await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
-    assert!(
-        matches!(next_command(&mut a_conn).await.1, ModelCommandKind::Delete { model_id } if model_id == TEST_MODEL)
-    );
+    assert!(matches!(next_command(&mut a_conn).await.1, ModelCommandKind::Delete { model_id } if model_id == q6));
     assert_eq!(
         app.delete(&format!("/api/clients/{a1}/models/echo"), &alice)
             .await
@@ -2937,6 +3236,596 @@ async fn installing_needs_manage_and_takes_catalog_ids_only() {
 }
 
 #[tokio::test]
+async fn a_revision_pins_an_older_commit_and_must_have_the_file() {
+    let (app, alice, client, mut conn) = alice_with_a_client(&[]).await;
+    let path = format!("/api/clients/{client}/models");
+    let older = "1".repeat(40);
+    let r = app
+        .post(
+            &path,
+            Some(&alice),
+            json!({ "repo": BARTOWSKI_7B, "file": Q6_K, "revision": older }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{:?}", r.json);
+    let ModelCommandKind::Pull { model: spec } = next_command(&mut conn).await.1 else {
+        panic!("expected a pull")
+    };
+    assert!(
+        spec.source.url.contains(&format!("/resolve/{older}/")),
+        "{}",
+        spec.source.url
+    );
+    assert_eq!(
+        (spec.source.size_bytes, spec.source.sha256),
+        (Q6_K_SIZE - 1, "ef".repeat(32))
+    );
+    assert_eq!(spec.id, hub_id(BARTOWSKI_7B, Q6_K), "the id leaves out the revision");
+    let r = app
+        .post(
+            &path,
+            Some(&alice),
+            json!({ "repo": BARTOWSKI_7B, "file": "Qwen2.5-7B-Instruct-Q4_K_M.gguf", "revision": older }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{:?}", r.json);
+    let r = app
+        .post(
+            &path,
+            Some(&alice),
+            json!({ "repo": BARTOWSKI_7B, "file": Q6_K, "revision": "5".repeat(40) }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{:?}", r.json);
+}
+
+#[tokio::test]
+async fn a_test_models_file_from_the_hub_keeps_its_id() {
+    let (app, alice, client, mut conn) = alice_with_a_client(&[]).await;
+    let path = format!("/api/clients/{client}/models");
+    let q4 = hub_install(BARTOWSKI_7B, "Qwen2.5-7B-Instruct-Q4_K_M.gguf");
+    let r = app.post(&path, Some(&alice), q4.clone()).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{:?}", r.json);
+    let ModelCommandKind::Pull { model: spec } = next_command(&mut conn).await.1 else {
+        panic!("expected a pull")
+    };
+    assert_eq!(spec.id, BIG_MODEL);
+    let test = &crate::models::test_models::all()[1];
+    assert_eq!(spec.source.sha256, test.spec.source.sha256);
+    // Its facts come from test-models.json: nothing to fetch.
+    assert!(app.state.installed.pending_arch(std::time::Instant::now()).is_empty());
+    assert!(app.state.installed.get(&client, BIG_MODEL).unwrap().arch.is_some());
+    // Once the client has it, installing it again is a 409.
+    app.report(
+        &client,
+        &conn,
+        vec![model(BIG_MODEL, Backend::LlamaCpp, ModelState::Available)],
+    );
+    let r = app.post(&path, Some(&alice), q4).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.error(), "Already on this client.");
+    let r = app.post(&path, Some(&alice), json!({ "test_model": BIG_MODEL })).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn inference_test_models_controls_the_test_models() {
+    let (app, alice, client, mut conn) = alice_with_a_client(&[]).await;
+    let config = app.get("/api/dashboard-config", &alice).await.json;
+    assert_eq!(config["test_models_enabled"], true);
+    let list = app.get(&format!("/api/test-models?client={client}"), &alice).await;
+    assert_eq!(list.status, StatusCode::OK);
+    assert_eq!(ids_of(&list.json, "model_id"), vec![TEST_MODEL, BIG_MODEL]);
+    assert_eq!(list.json[0]["repo"], "Qwen/Qwen2.5-0.5B-Instruct-GGUF");
+    assert_eq!(list.json[0]["parameters"], "0.5B");
+    assert_eq!(list.json[0]["size_bytes"], 491_400_032u64);
+    assert!(!list.json.to_string().contains("sha256"), "no hashes for the browser");
+    assert_eq!(
+        app.get("/api/test-models", &alice).await.status,
+        StatusCode::BAD_REQUEST,
+        "the client is required"
+    );
+
+    // Installing one: exactly the file's spec, with no Hub call.
+    let r = app
+        .post(
+            &format!("/api/clients/{client}/models"),
+            Some(&alice),
+            json!({ "test_model": TEST_MODEL }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{:?}", r.json);
+    let ModelCommandKind::Pull { model: spec } = next_command(&mut conn).await.1 else {
+        panic!("expected a pull")
+    };
+    assert_eq!(spec, crate::models::test_models::all()[0].spec);
+    assert!(spec.source.url.contains("/resolve/main/"));
+    assert_eq!(app.hub.calls(), 0);
+    let row = app.state.installed.get(&client, TEST_MODEL).unwrap();
+    assert_eq!(
+        (row.row.repo.as_deref(), row.row.revision.as_ref()),
+        (Some("Qwen/Qwen2.5-0.5B-Instruct-GGUF"), None)
+    );
+    let r = app
+        .post(
+            &format!("/api/clients/{client}/models"),
+            Some(&alice),
+            json!({ "test_model": "nope" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    app.report(
+        &client,
+        &conn,
+        vec![
+            model("echo", Backend::Echo, ModelState::Loaded),
+            model(TEST_MODEL, Backend::LlamaCpp, ModelState::Available),
+        ],
+    );
+    app.state.installed.flush().await;
+
+    // Off: no list, no installs, but the copy on the client stays: in the
+    // inventory, on the card and in the Auto list.
+    let mut settings = settings(&[("INFERENCE_TEST_MODELS", "false")]);
+    settings.client.inference.echo_model_enabled = true;
+    let off = start(app.state.db.clone(), settings);
+    let conn = off.connect_with(
+        &client,
+        vec![
+            model("echo", Backend::Echo, ModelState::Loaded),
+            model(TEST_MODEL, Backend::LlamaCpp, ModelState::Available),
+        ],
+    );
+    assert_eq!(
+        off.get("/api/dashboard-config", &alice).await.json["test_models_enabled"],
+        false
+    );
+    let list = off.get(&format!("/api/test-models?client={client}"), &alice).await;
+    assert_eq!(list.json, json!([]));
+    let r = off
+        .post(
+            &format!("/api/clients/{client}/models"),
+            Some(&alice),
+            json!({ "test_model": BIG_MODEL }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.error(), "Test models are turned off on this server.");
+    let detail = off.get(&format!("/api/clients/{client}/models"), &alice).await.json;
+    assert!(ids_of(&detail["models"], "id").contains(&TEST_MODEL.to_string()));
+    assert_eq!(priority_list(&off, &alice).await[0], (TEST_MODEL.to_string(), true));
+    drop(conn);
+}
+
+#[tokio::test]
+async fn client_models_rows_follow_installs_inventories_and_deletes() {
+    let (app, alice, client, mut conn) = alice_with_a_client(&[]).await;
+    // Models from before the table: unknown origin, and the test model
+    // with its provenance and shape.
+    app.report(
+        &client,
+        &conn,
+        vec![
+            model("echo", Backend::Echo, ModelState::Loaded),
+            model("mystery", Backend::LlamaCpp, ModelState::Available),
+            model(TEST_MODEL, Backend::LlamaCpp, ModelState::Available),
+        ],
+    );
+    let rows = |app: &TestApp| -> Vec<String> {
+        let mut ids: Vec<String> = app
+            .state
+            .installed
+            .for_client(&client)
+            .into_iter()
+            .map(|m| m.row.model_id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(rows(&app), vec!["mystery", TEST_MODEL]);
+    let mystery = app.state.installed.get(&client, "mystery").unwrap();
+    assert_eq!((mystery.row.repo, mystery.arch), (None, None));
+    let test = app.state.installed.get(&client, TEST_MODEL).unwrap();
+    assert_eq!(
+        test.row.sha256.as_deref(),
+        Some(crate::models::test_models::all()[0].spec.source.sha256.as_str())
+    );
+    assert_eq!(test.arch.unwrap().block_count, 24);
+    let detail = app.get(&format!("/api/clients/{client}/models"), &alice).await.json;
+    let card: Vec<&Value> = detail["models"].as_array().unwrap().iter().collect();
+    assert_eq!(
+        card.iter().find(|m| m["id"] == "mystery").unwrap()["source"],
+        Value::Null
+    );
+    assert_eq!(
+        card.iter().find(|m| m["id"] == TEST_MODEL).unwrap()["source"]["repo"],
+        "Qwen/Qwen2.5-0.5B-Instruct-GGUF"
+    );
+
+    // An install's row survives inventories that don't list it yet (or
+    // list it failed) until its pull ends.
+    let q6 = hub_id(BARTOWSKI_7B, Q6_K);
+    let r = app
+        .post(
+            &format!("/api/clients/{client}/models"),
+            Some(&alice),
+            hub_install(BARTOWSKI_7B, Q6_K),
+        )
+        .await;
+    let command_id = r.json["command_id"].as_str().unwrap().to_string();
+    next_command(&mut conn).await;
+    let before = vec![
+        model("mystery", Backend::LlamaCpp, ModelState::Available),
+        model(TEST_MODEL, Backend::LlamaCpp, ModelState::Available),
+        model(&q6, Backend::LlamaCpp, ModelState::Failed),
+    ];
+    app.report(&client, &conn, before.clone());
+    assert!(rows(&app).contains(&q6), "still being pulled");
+    app.state.model_commands.on_status(
+        conn.id,
+        &command_id,
+        CommandState::Failed,
+        None,
+        Some("bad hash".into()),
+    );
+    app.report(&client, &conn, before);
+    assert!(!rows(&app).contains(&q6), "the failed pull cleared up");
+
+    // A delete that works removes the row; so does an inventory without it.
+    let r = app
+        .delete(&format!("/api/clients/{client}/models/{TEST_MODEL}"), &alice)
+        .await;
+    let delete_id = r.json["command_id"].as_str().unwrap().to_string();
+    let finished = app
+        .state
+        .model_commands
+        .on_status(conn.id, &delete_id, CommandState::Done, None, None)
+        .unwrap();
+    crate::models::on_command_finished(&app.state, &finished);
+    assert_eq!(rows(&app), vec!["mystery"]);
+    app.report(&client, &conn, vec![]);
+    assert!(rows(&app).is_empty());
+}
+
+#[tokio::test]
+async fn the_auto_list_is_whats_installed_in_the_pool() {
+    let app = test_app(&[]).await;
+    let admin = app.setup_admin().await;
+    let alice = app.signup("alice").await;
+    let bob = app.signup("bob").await;
+    let desk = app.enroll(&alice, "desk").await;
+    let laptop = app.enroll(&alice, "laptop").await;
+    let bobs = app.enroll(&bob, "bob-pc").await;
+    let desk_conn = app.connect_with(
+        &desk,
+        vec![
+            model("echo", Backend::Echo, ModelState::Loaded),
+            model(BIG_MODEL, Backend::LlamaCpp, ModelState::Available),
+        ],
+    );
+    let laptop_conn = app.connect_with(
+        &laptop,
+        vec![model(TEST_MODEL, Backend::LlamaCpp, ModelState::Available)],
+    );
+    // Bob's model isn't in Alice's pool.
+    let _bob_conn = app.connect_with(
+        &bobs,
+        vec![model("bobs-model", Backend::LlamaCpp, ModelState::Available)],
+    );
+    let pairs =
+        |list: &[(&str, bool)]| -> Vec<(String, bool)> { list.iter().map(|(m, e)| (m.to_string(), *e)).collect() };
+    assert_eq!(
+        priority_list(&app, &alice).await,
+        pairs(&[(BIG_MODEL, true), (TEST_MODEL, true), ("echo", true)])
+    );
+    assert_eq!(
+        priority_list(&app, &bob).await,
+        pairs(&[("bobs-model", true), ("echo", true)])
+    );
+    // The admin pools everything.
+    assert_eq!(priority_list(&app, &admin).await.len(), 4);
+
+    // The chat picker's Auto section is the same list.
+    let picker = app.get("/api/chat/models", &alice).await.json;
+    assert_eq!(
+        ids_of(&picker["auto"]["priority"], "model"),
+        vec![BIG_MODEL, TEST_MODEL, "echo"]
+    );
+
+    // Alice puts the small one first, then her desk goes offline: the 7B
+    // stays, not offered, and keeps its place.
+    app.put(
+        "/api/me/model-priority",
+        &alice,
+        json!([{ "model": TEST_MODEL, "enabled": true }, { "model": BIG_MODEL, "enabled": false }]),
+    )
+    .await;
+    app.disconnect(&desk, &desk_conn);
+    let list = app.get("/api/me/model-priority", &alice).await.json;
+    assert_eq!(ids_of(&list, "model"), vec![TEST_MODEL, BIG_MODEL, "echo"]);
+    assert_eq!(
+        (&list[1]["offered"], &list[1]["enabled"]),
+        (&json!(false), &json!(false))
+    );
+    assert_eq!(list[2]["offered"], false, "echo was only on the desk");
+
+    // The 0.5B leaves the laptop: hidden, not forgotten. A save meanwhile
+    // keeps its row, and when it's back so is its place.
+    app.report(&laptop, &laptop_conn, vec![]);
+    assert_eq!(
+        priority_list(&app, &alice).await,
+        pairs(&[(BIG_MODEL, false), ("echo", true)])
+    );
+    let r = app
+        .put(
+            "/api/me/model-priority",
+            &alice,
+            json!([{ "model": BIG_MODEL, "enabled": false }]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = app
+        .put(
+            "/api/me/model-priority",
+            &alice,
+            json!([{ "model": TEST_MODEL, "enabled": true }]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "not in the list now");
+    app.report(
+        &laptop,
+        &laptop_conn,
+        vec![model(TEST_MODEL, Backend::LlamaCpp, ModelState::Available)],
+    );
+    assert_eq!(
+        priority_list(&app, &alice).await,
+        pairs(&[(TEST_MODEL, true), (BIG_MODEL, false), ("echo", true)])
+    );
+}
+
+#[tokio::test]
+async fn hub_search_filters_sorts_and_pages() {
+    let (app, alice, client, conn) = alice_with_a_client(&[]).await;
+    let search = |query: &str| format!("/api/hub/models?client={client}&{query}");
+
+    // The defaults: most downloaded, well-known publishers only.
+    let r = app.get(&search("q=qwen"), &alice).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+    assert_eq!(
+        ids_of(&r.json["results"], "repo"),
+        vec![BARTOWSKI_7B, "Qwen/Qwen2.5-32B-Instruct-GGUF"],
+        "acme isn't well known; the gated repo is never shown"
+    );
+    assert_eq!((&r.json["scanned"], &r.json["shown"]), (&json!(3), &json!(2)));
+    assert_eq!(r.json["next_cursor"], Value::Null);
+    let first = &r.json["results"][0];
+    assert_eq!(
+        (
+            &first["author"],
+            &first["parameters"],
+            &first["architecture"],
+            &first["license"],
+            &first["trusted"]
+        ),
+        (
+            &json!("bartowski"),
+            &json!("7.6B"),
+            &json!("qwen2"),
+            &json!("apache-2.0"),
+            &json!(true)
+        )
+    );
+    assert_eq!(first["installed_here"], json!([]));
+    assert_eq!(app.hub.searches.lock().unwrap()[0].sort, SortKey::Downloads);
+
+    // Everyone, and sizes.
+    let r = app.get(&search("q=qwen&publishers=all&size=lt3"), &alice).await;
+    assert_eq!(ids_of(&r.json["results"], "repo"), vec!["acme/Tiny-Qwen-GGUF"]);
+    let r = app.get(&search("q=qwen&publishers=all&size=3-9,20-40"), &alice).await;
+    assert_eq!(
+        ids_of(&r.json["results"], "repo"),
+        vec![BARTOWSKI_7B, "Qwen/Qwen2.5-32B-Instruct-GGUF"]
+    );
+
+    // Sorts map to the Hub's names; anything else is a 400.
+    for (sort, key) in [
+        ("trending", SortKey::Trending),
+        ("likes", SortKey::Likes),
+        ("updated", SortKey::Updated),
+        ("created", SortKey::Created),
+    ] {
+        app.get(&search(&format!("q=qwen&sort={sort}")), &alice).await;
+        assert_eq!(app.hub.searches.lock().unwrap().last().unwrap().sort, key);
+    }
+    for bad in [
+        "sort=newest",
+        "size=huge",
+        "publishers=some",
+        "fit=maybe",
+        &format!("q={}", "x".repeat(101)),
+    ] {
+        let r = app.get(&search(bad), &alice).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert_eq!(
+        app.get("/api/hub/models?q=qwen", &alice).await.status,
+        StatusCode::BAD_REQUEST
+    );
+
+    // installed_here: matched on the repo, case-insensitively.
+    app.report(
+        &client,
+        &conn,
+        vec![model(BIG_MODEL, Backend::LlamaCpp, ModelState::Available)],
+    );
+    let r = app.get(&search("q=qwen"), &alice).await;
+    assert_eq!(r.json["results"][0]["installed_here"], json!([BIG_MODEL]));
+
+    // Small upstream pages: up to three are read for 20 results, and the
+    // rest come with the cursor, which only fits its own query.
+    app.hub.add(FakeRepo {
+        meta: fake_meta(
+            "unsloth/Qwen3-4B-Instruct-GGUF",
+            "unsloth",
+            Some(4_000_000_000),
+            json!({}),
+        ),
+        revision: "6".repeat(40),
+        files: vec![lfs("Qwen3-4B-Instruct-Q4_K_M.gguf", 2_500_000_000, &"dd".repeat(32))],
+        older: vec![],
+        arch: None,
+    });
+    *app.hub.page_size.lock().unwrap() = Some(1);
+    let before = app.hub.calls();
+    // "i": bartowski, acme (not well known), Qwen, unsloth.
+    let r = app.get(&search("q=i"), &alice).await;
+    assert_eq!(app.hub.calls() - before, 3);
+    assert_eq!((&r.json["scanned"], &r.json["shown"]), (&json!(3), &json!(2)));
+    let cursor = r.json["next_cursor"].as_str().unwrap().to_string();
+    let more = app.get(&search(&format!("q=i&cursor={cursor}")), &alice).await;
+    assert_eq!(more.status, StatusCode::OK, "{:?}", more.json);
+    assert_eq!(
+        ids_of(&more.json["results"], "repo"),
+        vec!["unsloth/Qwen3-4B-Instruct-GGUF"]
+    );
+    assert_eq!(more.json["next_cursor"], Value::Null);
+    let foreign = app.get(&search(&format!("q=llama&cursor={cursor}")), &alice).await;
+    assert_eq!(foreign.status, StatusCode::BAD_REQUEST);
+
+    // Only for clients the user can see.
+    let bob = app.signup("bob").await;
+    assert_eq!(app.get(&search("q=qwen"), &bob).await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_repos_files_are_described_and_its_header_read_once() {
+    let app = test_app(&[]).await;
+    app.setup_admin().await;
+    let alice = app.signup("alice").await;
+    let desk = app.enroll(&alice, "desk").await;
+    let laptop = app.enroll(&alice, "laptop").await;
+    let _desk = app.connect(&desk);
+    let _laptop = app.connect_with(
+        &laptop,
+        vec![model(
+            &hub_id(BARTOWSKI_7B, Q6_K),
+            Backend::LlamaCpp,
+            ModelState::Available,
+        )],
+    );
+    let path = format!("/api/hub/models/{BARTOWSKI_7B}/files?client={desk}");
+    let r = app.get(&path, &alice).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+    let body = &r.json;
+    assert_eq!(
+        (
+            &body["repo"],
+            &body["revision"],
+            &body["parameters"],
+            &body["context"],
+            &body["native_context"]
+        ),
+        (
+            &json!(BARTOWSKI_7B),
+            &json!(BARTOWSKI_REV),
+            &json!("7.6B"),
+            &json!(8_192),
+            &json!(32_768)
+        )
+    );
+    assert_eq!(
+        (&body["arch_known"], &body["license"]),
+        (&json!(true), &json!("apache-2.0"))
+    );
+    let files = body["files"].as_array().unwrap();
+    assert_eq!(
+        ids_of(&body["files"], "file"),
+        vec!["Qwen2.5-7B-Instruct-Q4_K_M.gguf", Q6_K]
+    );
+    assert_eq!(files[0]["model_id"], BIG_MODEL);
+    assert_eq!(files[0]["quantization"], "Q4_K_M");
+    assert_eq!(files[0]["bits_per_weight"], 4.92);
+    assert_eq!(files[1]["display_name"], "Qwen2.5-7B-Instruct (Q6_K) · bartowski");
+    assert_eq!(
+        (&files[0]["on_other_clients"], &files[1]["on_other_clients"]),
+        (&json!(0), &json!(1))
+    );
+    assert!(!body.to_string().contains("lfs") && !body.to_string().contains(Q6_K_SHA));
+    assert_eq!(
+        body["skipped"],
+        json!([{ "file": "Qwen2.5-7B-Instruct-Q8_0-00001-of-00002.gguf", "reason": "Split into parts: not supported yet" }])
+    );
+    // The header was read once, and kept.
+    app.get(&path, &alice).await;
+    assert_eq!(app.hub.header_calls.load(Ordering::SeqCst), 1);
+    assert!(app.state.installed.arch_for(BARTOWSKI_7B, BARTOWSKI_REV).is_some());
+
+    // Missing, gated and malformed repos.
+    for (repo, status) in [
+        ("nobody/Nothing-GGUF", StatusCode::NOT_FOUND),
+        ("meta/Secret-GGUF", StatusCode::NOT_FOUND),
+        ("a/..", StatusCode::BAD_REQUEST),
+        ("a/b%2Fc", StatusCode::BAD_REQUEST),
+    ] {
+        let r = app
+            .get(&format!("/api/hub/models/{repo}/files?client={desk}"), &alice)
+            .await;
+        assert_eq!(r.status, status, "{repo}: {:?}", r.json);
+    }
+}
+
+#[tokio::test]
+async fn while_the_hub_rate_limits_the_server_backs_off() {
+    let (app, alice, client, _conn) = alice_with_a_client(&[]).await;
+    *app.hub.rate_limited.lock().unwrap() = Some(Duration::from_secs(30));
+    let r = app
+        .get(&format!("/api/hub/models?client={client}&q=qwen"), &alice)
+        .await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.json["retry_after_secs"], 30);
+    assert_eq!(
+        r.error(),
+        "Hugging Face is rate-limiting this server. Try again in 30 s."
+    );
+    let calls = app.hub.calls();
+    // Every Hub route and install answers 503 without asking again.
+    *app.hub.rate_limited.lock().unwrap() = None;
+    let r = app
+        .get(&format!("/api/hub/models/{BARTOWSKI_7B}/files?client={client}"), &alice)
+        .await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(r.json["retry_after_secs"].as_u64().unwrap() <= 30);
+    let r = app
+        .post(
+            &format!("/api/clients/{client}/models"),
+            Some(&alice),
+            hub_install(BARTOWSKI_7B, Q6_K),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(app.hub.calls(), calls, "no upstream call while backing off");
+    // Test models still install: they need no Hub.
+    let r = app
+        .post(
+            &format!("/api/clients/{client}/models"),
+            Some(&alice),
+            json!({ "test_model": TEST_MODEL }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn hub_requests_are_limited_per_user() {
+    let (app, alice, client, _conn) = alice_with_a_client(&[]).await;
+    let path = format!("/api/hub/models?client={client}&q=qwen");
+    for _ in 0..60 {
+        assert_eq!(app.get(&path, &alice).await.status, StatusCode::OK);
+    }
+    assert_eq!(app.get(&path, &alice).await.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
 async fn offline_clients_fail_commands_immediately() {
     let app = test_app(&[]).await;
     app.setup_admin().await;
@@ -2946,11 +3835,15 @@ async fn offline_clients_fail_commands_immediately() {
         .post(
             &format!("/api/clients/{a1}/models"),
             Some(&alice),
-            json!({ "catalog_id": TEST_MODEL }),
+            json!({ "test_model": TEST_MODEL }),
         )
         .await;
     assert_eq!(r.status, StatusCode::CONFLICT);
     assert!(r.error().contains("offline"), "{}", r.error());
+    assert!(
+        app.state.installed.get(&a1, TEST_MODEL).is_none(),
+        "no row for a pull that never left"
+    );
     assert_eq!(r.json["command"]["state"], "failed");
     let detail = app.get(&format!("/api/clients/{a1}/models"), &alice).await.json;
     assert_eq!(detail["connected"], false);
@@ -2963,7 +3856,7 @@ async fn offline_clients_fail_commands_immediately() {
         .post(
             &format!("/api/clients/{a1}/models"),
             Some(&alice),
-            json!({ "catalog_id": TEST_MODEL }),
+            json!({ "test_model": TEST_MODEL }),
         )
         .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
@@ -3041,19 +3934,18 @@ async fn the_picker_lists_usable_models_on_clients_the_user_can_use() {
             { "model": "warm", "model_name": "warm model", "clients": 1, "free_clients": 1, "loaded_on": 1, "queued": 0 },
         ])
     );
-    // Auto: the whole priority list, offered or not.
+    // Auto: what's installed in her pool (a download and a failed pull
+    // aside), offered or not.
     let priority = &both["auto"]["priority"];
-    assert_eq!(ids_of(priority, "model"), vec![BIG_MODEL, TEST_MODEL, "echo"]);
-    for not_on_clients in [&priority[0], &priority[1]] {
-        assert_eq!(
-            (&not_on_clients["offered"], &not_on_clients["enabled"]),
-            (&json!(false), &json!(true))
-        );
-    }
+    assert_eq!(ids_of(priority, "model"), vec!["pulling", "ready", "warm", "echo"]);
     assert_eq!(
-        (&priority[2]["offered"], &priority[2]["free"]),
-        (&json!(true), &json!(true))
+        (&priority[0]["offered"], &priority[0]["enabled"]),
+        (&json!(false), &json!(true)),
+        "still downloading"
     );
+    for offered in [&priority[1], &priority[2], &priority[3]] {
+        assert_eq!((&offered["offered"], &offered["free"]), (&json!(true), &json!(true)));
+    }
 
     // The admin sees and pools every client, with their owners.
     let all = app.get("/api/chat/models", &admin).await.json;
@@ -3095,7 +3987,7 @@ async fn the_picker_lists_usable_models_on_clients_the_user_can_use() {
     let list = app.get("/api/chat/models", &alice).await.json;
     assert_eq!(list["models"], json!([]));
     assert_eq!(list["clients"][0]["models"], json!([]));
-    assert_eq!(ids_of(&list["auto"]["priority"], "model"), vec![BIG_MODEL, TEST_MODEL]);
+    assert_eq!(list["auto"]["priority"], json!([]));
 }
 
 #[tokio::test]
@@ -3306,78 +4198,6 @@ async fn the_runtime_and_model_settings_are_set_through_commands() {
     assert_eq!(detail["commands"][0]["state"], "unsupported");
 }
 
-#[tokio::test]
-async fn models_needing_a_newer_runtime_are_not_installed_on_older_clients() {
-    let dir = std::env::temp_dir().join(format!("delegation-catalog-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("catalog.json");
-    std::fs::write(
-        &path,
-        json!([{
-            "id": "future-model",
-            "name": "Future model",
-            "url": "https://example.com/future.gguf",
-            "sha256": "ab".repeat(32),
-            "size_bytes": 10,
-            "context": 8192,
-            "min_runtime_version": "b99999"
-        }])
-        .to_string(),
-    )
-    .unwrap();
-    let app = test_app(&[("MODEL_CATALOG_PATH", path.to_str().unwrap())]).await;
-    let _ = std::fs::remove_dir_all(&dir);
-    app.setup_admin().await;
-    let alice = app.signup("alice").await;
-    let a1 = app.enroll(&alice, "alice-pc").await;
-    let mut conn = app.connect(&a1);
-    let catalog = app.get("/api/models/catalog", &alice).await.json;
-    assert_eq!(catalog[2]["id"], "future-model", "after the built-in entries");
-    assert_eq!(catalog[2]["min_runtime_version"], "b99999");
-
-    app.state.live.set_inventory(
-        &a1,
-        conn.id,
-        Inventory {
-            models: vec![],
-            storage: Storage::default(),
-            runtimes: vec![protocol::RuntimeInfo {
-                backend: Backend::LlamaCpp,
-                version: "b12110".into(),
-                variant: "cpu".into(),
-                state: protocol::RuntimeState::Ready,
-                selected: true,
-                automatic: true,
-                devices: vec![],
-                error: None,
-            }],
-        },
-    );
-    let r = app
-        .post(
-            &format!("/api/clients/{a1}/models"),
-            Some(&alice),
-            json!({ "catalog_id": "future-model" }),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::CONFLICT);
-    assert!(
-        r.json["error"].as_str().unwrap().contains("needs llama.cpp b99999"),
-        "{:?}",
-        r.json
-    );
-    assert!(conn.outbound.try_recv().is_err(), "nothing was sent");
-    // The test model has no minimum.
-    let r = app
-        .post(
-            &format!("/api/clients/{a1}/models"),
-            Some(&alice),
-            json!({ "catalog_id": TEST_MODEL }),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::ACCEPTED);
-}
-
 // ---------------- Auto ----------------
 
 fn auto() -> Value {
@@ -3570,18 +4390,27 @@ async fn priority_list(app: &TestApp, cookie: &str) -> Vec<(String, bool)> {
 }
 
 #[tokio::test]
-async fn the_priority_list_saves_resets_and_takes_in_new_catalog_entries() {
-    let (app, alice, _, _conn) = alice_with_a_client(&[]).await;
+async fn the_priority_list_saves_resets_and_takes_in_new_models() {
+    let (app, alice, client, conn) = alice_with_a_client(&[]).await;
     let pairs =
         |list: &[(&str, bool)]| -> Vec<(String, bool)> { list.iter().map(|(m, e)| (m.to_string(), *e)).collect() };
+    app.report(
+        &client,
+        &conn,
+        vec![
+            model("echo", Backend::Echo, ModelState::Loaded),
+            model(TEST_MODEL, Backend::LlamaCpp, ModelState::Available),
+            model(BIG_MODEL, Backend::LlamaCpp, ModelState::Available),
+        ],
+    );
     assert_eq!(
         priority_list(&app, &alice).await,
         pairs(&[(BIG_MODEL, true), (TEST_MODEL, true), ("echo", true)])
     );
-    let first = app.get("/api/me/model-priority", &alice).await.json[2].clone();
+    let echo = app.get("/api/me/model-priority", &alice).await.json[2].clone();
     assert_eq!(
-        first,
-        json!({ "model": "echo", "model_name": "Echo (test model)", "enabled": true, "offered": true, "free": true })
+        echo,
+        json!({ "model": "echo", "model_name": "Echo (test model)", "enabled": true, "offered": true, "free": true, "best_fit": null })
     );
 
     let saved = app
@@ -3616,38 +4445,45 @@ async fn the_priority_list_saves_resets_and_takes_in_new_catalog_entries() {
         "unchanged"
     );
 
-    // Another user's list is their own.
+    // Another user's list is their own (and their pool is empty).
     let bob = app.signup("bob").await;
-    assert_eq!(
-        app.get("/api/me/model-priority", &bob).await.json[0]["model"],
-        BIG_MODEL
-    );
+    assert_eq!(priority_list(&app, &bob).await, pairs(&[("echo", true)]));
 
-    // A new catalog entry (a bigger model) appears at its default place:
-    // first, ahead of what Alice ordered.
-    let mut settings = settings(&[]);
-    let mut big = crate::models::catalog::builtin()[1].clone();
-    big.spec.id = "big-7b".into();
-    big.spec.display_name = "Big 7B".into();
-    big.spec.meta.parameters = Some("70B".into());
-    big.hf = None;
-    big.origin = crate::models::catalog::Origin::File;
-    settings.catalog_file.push(big);
-    let restarted = start(app.state.db.clone(), settings);
+    // A newly installed, bigger model appears at its default place: first,
+    // ahead of what Alice ordered. Its name is the newest row's.
+    let mut big = model("big-70b", Backend::LlamaCpp, ModelState::Available);
+    big.meta.parameters = Some("70B".into());
+    big.display_name = "Big 70B".into();
+    app.report(
+        &client,
+        &conn,
+        vec![
+            model("echo", Backend::Echo, ModelState::Loaded),
+            model(TEST_MODEL, Backend::LlamaCpp, ModelState::Available),
+            model(BIG_MODEL, Backend::LlamaCpp, ModelState::Available),
+            big,
+        ],
+    );
+    let list = app.get("/api/me/model-priority", &alice).await.json;
+    assert_eq!(list[0]["model_name"], "Big 70B");
     assert_eq!(
-        priority_list(&restarted, &alice).await,
+        priority_list(&app, &alice).await,
         pairs(&[
-            ("big-7b", true),
+            ("big-70b", true),
             ("echo", true),
             (TEST_MODEL, false),
             (BIG_MODEL, false)
         ])
     );
 
+    // It all survives a restart.
+    app.state.installed.flush().await;
+    let restarted = start(app.state.db.clone(), settings(&[]));
+    assert_eq!(priority_list(&restarted, &alice).await.len(), 4);
     let reset = restarted.delete("/api/me/model-priority", &alice).await;
     assert_eq!(reset.status, StatusCode::OK);
     assert_eq!(
         priority_list(&restarted, &alice).await,
-        pairs(&[("big-7b", true), (BIG_MODEL, true), (TEST_MODEL, true), ("echo", true)])
+        pairs(&[("big-70b", true), (BIG_MODEL, true), (TEST_MODEL, true), ("echo", true)])
     );
 }

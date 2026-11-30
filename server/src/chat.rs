@@ -334,7 +334,7 @@ async fn check_target(state: &AppState, user: &User, target: &Target) -> ApiResu
             check_queue(state).map(|()| Vec::new())
         }
         Target::Auto => {
-            let candidates = priority::enabled_models(&priority::load(state, &user.id).await?);
+            let candidates = priority::enabled_models(&priority::load(state, user).await?);
             let clients = reachable(state, user).await?;
             let offered = pool_availability(state, &clients);
             if !candidates.iter().any(|m| offered.contains_key(m)) {

@@ -109,13 +109,41 @@ rows means the defaults (`models::priority::default_priority`).
 
 | Column | Meaning |
 |---|---|
-| `user_id`, `model` | The primary key. Deleting the user deletes their list. `model` is a catalog id, or `echo`. |
+| `user_id`, `model` | The primary key. Deleting the user deletes their list. `model` is a model id, or `echo`. |
 | `position` | 0 is first choice. |
 | `enabled` | 0: Auto never uses it. |
 
-A catalog model with no row (one the user has never ordered, such as a new
-catalog entry) is slotted in at its default position, enabled. Rows for
-models that have left the catalog are ignored.
+A model in the user's pool with no row (one the user has never ordered, such
+as one just installed) is slotted in at its default position, enabled. Rows
+for models no longer on any of the user's clients are kept but hidden, so a
+model that comes back keeps its place.
+
+**`client_models`** (migration 5): what each client has installed, and where
+it came from. The client's inventory decides whether a model is there; a row
+adds its Hugging Face origin, so the server can size it for fit, name it
+while the client is offline, and keep it in its owner's Auto list. Written
+before a pull is sent; created from an inventory for models that predate the
+table (`repo` NULL: unknown origin; the two test models get theirs from
+`server/test-models.json`); deleted when an inventory stops listing the model
+(unless a pull of it is still running) or a delete succeeds. The server keeps
+an in-memory copy (`models::installed`) and never reads the table at request
+time.
+
+| Column | Meaning |
+|---|---|
+| `client_id`, `model_id` | The primary key. Deleting the client deletes its rows. |
+| `display_name` | The name the pull used (or the inventory's). |
+| `repo`, `file`, `revision`, `sha256` | Where it came from: the canonical `owner/name`, the file, the 40-hex commit it was pinned to (NULL for test-model installs, which use `resolve/main`), and the file's SHA-256. All NULL for unknown origin. |
+| `size_bytes`, `parameters`, `parameter_count`, `quantization`, `context_length` | What fit and the default Auto order use. |
+| `installed_by` | Who installed it; NULL if unknown or the user was deleted. |
+| `installed_at`, `last_seen_at` | When it was installed (or first reported), and the last inventory that listed it. |
+
+**`hf_repo_arch`** (migration 5): GGUF header facts (architecture, layers,
+heads, embedding width, native context) per `(repo, revision)`, a cache of
+what the Hub serves and immutable per commit. Rows nothing in `client_models`
+refers to are deleted after 30 days, at startup and daily.
+
+Migration 5 only adds tables, so it keeps `min_compatible_version` at 4.
 
 ### Migration 4 is breaking
 

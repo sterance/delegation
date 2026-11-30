@@ -239,23 +239,6 @@ def update_pins(pins: dict, release: dict, verify=download_sha256) -> Result:
     return out
 
 
-def catalog_notes(catalog: Path | None, old: str, new: str) -> list[str]:
-    """Catalog models that need a release in (old, new]."""
-    if catalog is None:
-        return []
-    try:
-        entries = json.loads(catalog.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
-        raise UpdateError(f"couldn't read the catalog {catalog}: {e}") from e
-    lo, hi = tag_number(old), tag_number(new)
-    notes = []
-    for e in entries if isinstance(entries, list) else []:
-        need = e.get("min_runtime_version")
-        if isinstance(need, str) and TAG.match(need) and lo < tag_number(need) <= hi:
-            notes.append(f"`{e.get('id', '?')}` needs {need}: this bump makes it installable.")
-    return notes
-
-
 GPU_CHECKLIST = """\
 GitHub's runners have no GPU, so CI only runs the CPU build
 (`runtime-smoke`). Before merging, on a machine with an NVIDIA GPU (and, if
@@ -272,7 +255,7 @@ you have one, an AMD or Intel GPU for Vulkan), with this branch's client:
 """
 
 
-def body_for(old: str, new: str, result: Result, release: dict, notes: list[str], verified: bool) -> str:
+def body_for(old: str, new: str, result: Result, release: dict, verified: bool) -> str:
     parts = []
     if result.problems:
         parts.append(
@@ -290,8 +273,6 @@ def body_for(old: str, new: str, result: Result, release: dict, notes: list[str]
         f"- Release: {release.get('html_url', f'https://github.com/{REPO}/releases/tag/{new}')}\n"
         f"- Changes: https://github.com/{REPO}/compare/{old}...{new}\n"
     )
-    if notes:
-        parts.append("## Catalog\n\n" + "\n".join(f"- {n}" for n in notes) + "\n")
     rows = "\n".join(
         f"| {label} | `{name}` | `{sha}` | {size:,}{' (unchanged)' if same else ''} |"
         for label, name, sha, size, same in result.updated
@@ -322,9 +303,8 @@ def check(args, get_json=fetch_json, verify=download_sha256) -> Proposal | None:
     result = update_pins(pins, release, download)
     changes.set(PINS, json.dumps(result.pins, indent=2) + "\n")
     changes.sub("README.md", rf"(The release \(currently\s+`){re.escape(old)}`", rf"\g<1>{new}`")
-    notes = catalog_notes(args.catalog, old, new)
     title = f"Update llama.cpp to {new}" + (" (some variants need attention)" if result.problems else "")
-    body = body_for(old, new, result, release, notes, verified=download is not None)
+    body = body_for(old, new, result, release, verified=download is not None)
     return Proposal(title=title, body=body, changes=changes, version=new)
 
 
@@ -336,7 +316,6 @@ def main(argv=None) -> int:
         action="store_true",
         help="with --dry-run, still download every changed file and check its hash (several GB)",
     )
-    p.add_argument("--catalog", type=Path, help="a MODEL_CATALOG_PATH file, to note models this release makes installable")
     p.add_argument("--root", type=Path, default=REPO_ROOT, help="the repository (default: this one)")
     args = p.parse_args(argv)
     out = os.environ.get("UPDATE_OUT")
