@@ -89,14 +89,14 @@ export default function Chat() {
         <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', px: 1, minHeight: 48 }}>
           {!sidebarOpen && (
             <>
+              <Tooltip title="New chat">
+                <IconButton onClick={chat.newChat} aria-label="New chat" color="primary">
+                  <EditNoteIcon />
+                </IconButton>
+              </Tooltip>
               <Tooltip title="Show chats">
                 <IconButton onClick={() => setSidebarOpen(true)} aria-label="Show chat list">
                   <MenuIcon />
-                </IconButton>
-              </Tooltip>
-              <Tooltip title="New chat">
-                <IconButton onClick={chat.newChat} aria-label="New chat">
-                  <EditNoteIcon />
                 </IconButton>
               </Tooltip>
             </>

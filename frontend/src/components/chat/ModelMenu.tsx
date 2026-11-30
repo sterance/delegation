@@ -10,8 +10,10 @@ import {
 } from '@dnd-kit/core'
 import { SortableContext, arrayMove, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
+import ArrowBackIcon from '@mui/icons-material/ArrowBack'
 import AutoAwesomeIcon from '@mui/icons-material/AutoAwesome'
 import CheckIcon from '@mui/icons-material/Check'
+import ChevronRightIcon from '@mui/icons-material/ChevronRight'
 import DragIndicatorIcon from '@mui/icons-material/DragIndicator'
 import Alert from '@mui/material/Alert'
 import Box from '@mui/material/Box'
@@ -26,7 +28,7 @@ import ListSubheader from '@mui/material/ListSubheader'
 import Popover from '@mui/material/Popover'
 import Switch from '@mui/material/Switch'
 import Typography from '@mui/material/Typography'
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { useAuth } from '../../auth/context'
 import type { ModelChoices, ModelOption, PickerClient, PoolModel, PriorityItem } from '../../types/chat'
 
@@ -205,11 +207,51 @@ function Choice({
 
 const subheader = { lineHeight: 2.5, bgcolor: 'background.paper' }
 
+type Section = 'auto' | 'models' | 'clients'
+
+const sectionTitles: Record<Section, string> = { auto: 'Auto', models: 'Models', clients: 'Clients' }
+
+/** Which submenu an option id lives in. */
+function sectionOf(id: string | null): Section | null {
+  if (!id) return null
+  if (id === 'auto') return 'auto'
+  if (id.startsWith('pool/')) return 'models'
+  return 'clients'
+}
+
+/** A top-level row that opens one submenu. */
+function SectionRow({
+  title,
+  summary,
+  holdsSelection,
+  icon,
+  onOpen,
+}: {
+  title: string
+  summary: string
+  holdsSelection: boolean
+  icon?: ReactNode
+  onOpen: () => void
+}) {
+  return (
+    <ListItemButton selected={holdsSelection} onClick={onOpen}>
+      <ListItemIcon sx={{ minWidth: 32 }}>{holdsSelection ? <CheckIcon fontSize="small" /> : icon}</ListItemIcon>
+      <ListItemText
+        primary={title}
+        secondary={summary}
+        sx={{ minWidth: 0 }}
+        slotProps={{ primary: { noWrap: true }, secondary: { noWrap: true } }}
+      />
+      <ChevronRightIcon fontSize="small" color="action" sx={{ ml: 1, flexShrink: 0 }} />
+    </ListItemButton>
+  )
+}
+
 /**
- * What a reply can be sent to, in three sections: Auto (with the user's
- * priority list), each model across their pool ("any client"), and each
- * client they can use. Busy entries are listed and selectable: sending to
- * them queues.
+ * What a reply can be sent to. The top level has three submenus: Auto (with
+ * the user's priority list), each model across their pool ("any client"), and
+ * each client they can use. Busy entries are listed and selectable: sending
+ * to them queues.
  */
 export default function ModelMenu({
   anchor,
@@ -229,6 +271,25 @@ export default function ModelMenu({
   }
   const auto = option('auto')
 
+  // The open submenu; back to the top level each time the menu opens.
+  const [section, setSection] = useState<Section | null>(null)
+  const [openedFor, setOpenedFor] = useState(anchor)
+  if (openedFor !== anchor) {
+    setOpenedFor(anchor)
+    if (anchor) setSection(null)
+  }
+
+  const selectedSection = sectionOf(selectedId)
+  const selected = selectedId ? option(selectedId) : undefined
+  const modelsSummary =
+    selectedSection === 'models' && selected
+      ? selected.label
+      : `${choices.models.length} model${choices.models.length === 1 ? '' : 's'}`
+  const clientsSummary =
+    selectedSection === 'clients' && selected
+      ? `${selected.detail} · ${selected.label}`
+      : `${choices.clients.length} client${choices.clients.length === 1 ? '' : 's'}`
+
   return (
     <Popover
       anchorEl={anchor}
@@ -246,105 +307,145 @@ export default function ModelMenu({
       <List dense disablePadding>
         {heading && <ListSubheader sx={subheader}>{heading}</ListSubheader>}
 
-        <ListSubheader sx={subheader}>Auto</ListSubheader>
-        {auto && (
-          <Choice
-            option={auto}
-            selected={selectedId === 'auto'}
-            primary="Auto"
-            secondary={autoNote(choices.priority)}
-            icon={<AutoAwesomeIcon fontSize="small" color="action" />}
-            onPick={pick}
-          />
-        )}
-        {priority && choices.priority.length > 0 && (
-          <Box sx={{ pb: 0.5 }}>
-            <PriorityList items={choices.priority} controls={priority} />
-            <Box sx={{ px: 2 }}>
-              <Button size="small" onClick={priority.onReset}>
-                Reset to defaults
-              </Button>
-            </Box>
-            {priority.error && (
-              <Alert severity="error" sx={{ mx: 1, my: 0.5 }}>
-                Couldn't save the Auto list: {priority.error}
-              </Alert>
-            )}
-          </Box>
+        {section === null ? (
+          <>
+            <SectionRow
+              title="Auto"
+              summary={autoNote(choices.priority)}
+              holdsSelection={selectedSection === 'auto'}
+              icon={<AutoAwesomeIcon fontSize="small" color="action" />}
+              onOpen={() => setSection('auto')}
+            />
+            <SectionRow
+              title="Models"
+              summary={modelsSummary}
+              holdsSelection={selectedSection === 'models'}
+              onOpen={() => setSection('models')}
+            />
+            <SectionRow
+              title="Clients"
+              summary={clientsSummary}
+              holdsSelection={selectedSection === 'clients'}
+              onOpen={() => setSection('clients')}
+            />
+          </>
+        ) : (
+          <ListSubheader sx={{ ...subheader, display: 'flex', alignItems: 'center', pl: 0.5 }}>
+            <IconButton size="small" aria-label="Back" onClick={() => setSection(null)} sx={{ mr: 0.5 }}>
+              <ArrowBackIcon fontSize="small" />
+            </IconButton>
+            {sectionTitles[section]}
+          </ListSubheader>
         )}
 
-        <ListSubheader sx={subheader}>Models</ListSubheader>
-        {choices.models.length === 0 && (
-          <ListItem>
-            <Typography variant="body2" color="text.secondary">
-              None of your clients has a model ready.
-            </Typography>
-          </ListItem>
-        )}
-        {choices.models.map((m) => {
-          const o = option(`pool/${m.model}`)
-          return (
-            o && (
+        {section === 'auto' && (
+          <>
+            {auto && (
               <Choice
-                key={o.id}
-                option={o}
-                selected={selectedId === o.id}
-                primary={m.model_name}
-                secondary={poolNote(m)}
+                option={auto}
+                selected={selectedId === 'auto'}
+                primary="Auto"
+                secondary={autoNote(choices.priority)}
+                icon={<AutoAwesomeIcon fontSize="small" color="action" />}
                 onPick={pick}
               />
-            )
-          )
-        })}
-
-        <ListSubheader sx={subheader}>Clients</ListSubheader>
-        {choices.clients.length === 0 && (
-          <ListItem>
-            <Typography variant="body2" color="text.secondary">
-              No clients yet: add one from Clients.
-            </Typography>
-          </ListItem>
+            )}
+            {priority && choices.priority.length > 0 && (
+              <Box sx={{ pb: 0.5 }}>
+                <PriorityList items={choices.priority} controls={priority} />
+                <Box sx={{ px: 2 }}>
+                  <Button size="small" onClick={priority.onReset}>
+                    Reset to defaults
+                  </Button>
+                </Box>
+                {priority.error && (
+                  <Alert severity="error" sx={{ mx: 1, my: 0.5 }}>
+                    Couldn't save the Auto list: {priority.error}
+                  </Alert>
+                )}
+              </Box>
+            )}
+          </>
         )}
-        {choices.clients.map((c) => (
-          <Box key={c.client_id} component="li" sx={{ listStyle: 'none', opacity: c.connected ? 1 : 0.55 }}>
-            <List dense disablePadding aria-label={c.client_name}>
-              <ListItem sx={{ py: 0.25 }}>
-                <ListItemText
-                  primary={c.client_name}
-                  secondary={c.owner.user_id === me ? undefined : `${c.owner.username}'s`}
-                  slotProps={{ primary: { noWrap: true, sx: { fontWeight: 500 } } }}
-                  sx={{ minWidth: 0 }}
-                />
-                <Typography variant="caption" color="text.secondary" sx={{ ml: 1, flexShrink: 0 }}>
-                  {clientStatus(c)}
+
+        {section === 'models' && (
+          <>
+            {choices.models.length === 0 && (
+              <ListItem>
+                <Typography variant="body2" color="text.secondary">
+                  None of your clients has a model ready.
                 </Typography>
               </ListItem>
-              {c.models.map((m) => {
-                const o = option(`${c.client_id}/${m.model}`)
-                return (
-                  o && (
-                    <Choice
-                      key={o.id}
-                      option={o}
-                      selected={selectedId === o.id}
-                      primary={m.model_name}
-                      secondary={m.state === 'loaded' ? 'loaded' : undefined}
-                      indent
-                      onPick={pick}
-                    />
-                  )
+            )}
+            {choices.models.map((m) => {
+              const o = option(`pool/${m.model}`)
+              return (
+                o && (
+                  <Choice
+                    key={o.id}
+                    option={o}
+                    selected={selectedId === o.id}
+                    primary={m.model_name}
+                    secondary={poolNote(m)}
+                    onPick={pick}
+                  />
                 )
-              })}
-              {c.connected && c.models.length === 0 && (
-                <ListItem sx={{ pl: 4 }}>
-                  <Typography variant="body2" color="text.secondary">
-                    No models ready
-                  </Typography>
-                </ListItem>
-              )}
-            </List>
-          </Box>
-        ))}
+              )
+            })}
+          </>
+        )}
+
+        {section === 'clients' && (
+          <>
+            {choices.clients.length === 0 && (
+              <ListItem>
+                <Typography variant="body2" color="text.secondary">
+                  No clients yet: add one from Clients.
+                </Typography>
+              </ListItem>
+            )}
+            {choices.clients.map((c) => (
+              <Box key={c.client_id} component="li" sx={{ listStyle: 'none', opacity: c.connected ? 1 : 0.55 }}>
+                <List dense disablePadding aria-label={c.client_name}>
+                  <ListItem sx={{ py: 0.25 }}>
+                    <ListItemText
+                      primary={c.client_name}
+                      secondary={c.owner.user_id === me ? undefined : `${c.owner.username}'s`}
+                      slotProps={{ primary: { noWrap: true, sx: { fontWeight: 500 } } }}
+                      sx={{ minWidth: 0 }}
+                    />
+                    <Typography variant="caption" color="text.secondary" sx={{ ml: 1, flexShrink: 0 }}>
+                      {clientStatus(c)}
+                    </Typography>
+                  </ListItem>
+                  {c.models.map((m) => {
+                    const o = option(`${c.client_id}/${m.model}`)
+                    return (
+                      o && (
+                        <Choice
+                          key={o.id}
+                          option={o}
+                          selected={selectedId === o.id}
+                          primary={m.model_name}
+                          secondary={m.state === 'loaded' ? 'loaded' : undefined}
+                          indent
+                          onPick={pick}
+                        />
+                      )
+                    )
+                  })}
+                  {c.connected && c.models.length === 0 && (
+                    <ListItem sx={{ pl: 4 }}>
+                      <Typography variant="body2" color="text.secondary">
+                        No models ready
+                      </Typography>
+                    </ListItem>
+                  )}
+                </List>
+              </Box>
+            ))}
+          </>
+        )}
       </List>
     </Popover>
   )
