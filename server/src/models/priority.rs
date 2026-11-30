@@ -361,13 +361,9 @@ mod tests {
 
     #[test]
     fn todays_catalog_puts_the_7b_model_first_and_echo_last() {
-        let catalog = Catalog::from_entries(vec![
-            // The test model has no meta.
-            spec("qwen2.5-0.5b-instruct-q4_k_m", None, None),
-            spec("qwen2.5-7b-instruct-q4_k_m", Some("7B"), Some("Q4_K_M")),
-        ]);
+        // The real built-in catalog (both entries have meta).
         assert_eq!(
-            default_priority(&catalog),
+            default_priority(&Catalog::builtin_only()),
             vec!["qwen2.5-7b-instruct-q4_k_m", "qwen2.5-0.5b-instruct-q4_k_m", "echo"]
         );
     }

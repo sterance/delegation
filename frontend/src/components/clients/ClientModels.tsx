@@ -35,7 +35,7 @@ import {
   type RuntimeInfo,
 } from '../../api'
 import type { ModelState, RunInfo } from '../../types/chat'
-import { formatBytes } from '../../utils/format'
+import { formatBytes, formatCatalogDetails } from '../../utils/format'
 import ConfirmationModal from '../common/ConfirmationModal'
 import TextPromptModal from '../common/TextPromptModal'
 
@@ -271,9 +271,10 @@ export default function ClientModels({ clientId, clientName, config }: Props) {
                       void act(() => installModel(clientId, entry.id))
                     }}
                   >
+                    {/* The secondary line will also carry the fit label ("fits in VRAM", …). */}
                     <ListItemText
                       primary={entry.display_name}
-                      secondary={installed.has(entry.id) ? 'Installed' : (tooOld ?? formatBytes(entry.size_bytes))}
+                      secondary={installed.has(entry.id) ? 'Installed' : (tooOld ?? formatCatalogDetails(entry))}
                     />
                   </MenuItem>
                 )

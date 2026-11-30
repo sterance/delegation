@@ -26,7 +26,7 @@ from `rust-toolchain.toml`, Node from `frontend/.nvmrc`, the Windows build's
 Inno Setup from `installer/inno-setup-version`), so no update changes
 `.github/workflows/`.
 
-Not covered: the test model in `config.env.example` (data, not software).
+Not covered: the built-in catalog in `server/catalog/builtin.json` (data, not software).
 
 ## Setup
 
@@ -83,7 +83,7 @@ To run the smoke test locally:
 
 ```sh
 export DELEGATION_SMOKE_DIR=/tmp/smoke
-eval "$(grep -E '^TEST_MODEL_(ID|URL|SHA256|SIZE_BYTES)=' config.env.example | sed 's/^/export /')"
+eval "$(jq -r '.[0] | "TEST_MODEL_ID=\(.id)", "TEST_MODEL_URL=\(.url)", "TEST_MODEL_SHA256=\(.sha256)", "TEST_MODEL_SIZE_BYTES=\(.size_bytes)"' server/catalog/builtin.json | sed 's/^/export /')"
 cargo test -p delegation-client --lib smoke -- --ignored --nocapture
 ```
 

@@ -159,6 +159,16 @@ export interface CatalogEntry {
   meta: ModelMeta
   /** The oldest llama.cpp release (e.g. "b12110") that can run it. */
   min_runtime_version: string | null
+  /** Where it lives on the Hugging Face Hub, if known. */
+  hf: HfRef | null
+}
+
+export interface HfRef {
+  /** "owner/name". */
+  repo: string
+  file: string
+  /** A commit SHA; absent means `main`. */
+  revision?: string
 }
 
 /** "b12110" -> 12110; null if it isn't a llama.cpp version. */

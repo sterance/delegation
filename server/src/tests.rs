@@ -2756,7 +2756,9 @@ async fn next_command(conn: &mut ConnHandle) -> (String, ModelCommandKind) {
     }
 }
 
-const TEST_MODEL: &str = crate::config::DEFAULT_TEST_MODEL_ID;
+/// The built-in catalog's small model.
+const TEST_MODEL: &str = "qwen2.5-0.5b-instruct-q4_k_m";
+const BIG_MODEL: &str = "qwen2.5-7b-instruct-q4_k_m";
 
 #[tokio::test]
 async fn installing_needs_manage_and_takes_catalog_ids_only() {
@@ -2813,8 +2815,24 @@ async fn installing_needs_manage_and_takes_catalog_ids_only() {
     assert!(a_conn.outbound.try_recv().is_err());
 
     let catalog = app.get("/api/models/catalog", &alice).await.json;
-    assert_eq!(catalog[0]["id"], TEST_MODEL);
-    assert!(catalog[0].get("url").is_none() && catalog[0].get("source").is_none());
+    let catalog = catalog.as_array().unwrap();
+    assert_eq!(catalog.len(), 2);
+    assert_eq!(
+        (&catalog[0]["id"], &catalog[1]["id"]),
+        (&json!(TEST_MODEL), &json!(BIG_MODEL))
+    );
+    for (entry, parameters) in catalog.iter().zip(["0.5B", "7B"]) {
+        assert_eq!(entry["meta"]["parameters"], parameters);
+        assert_eq!(entry["meta"]["quantization"], "Q4_K_M");
+        assert!(
+            entry["hf"]["repo"].is_string() && entry["hf"]["file"].is_string(),
+            "{entry}"
+        );
+        for secret in ["url", "sha256", "source"] {
+            assert!(entry.get(secret).is_none(), "{secret} in {entry}");
+        }
+        assert!(!entry.to_string().contains("sha256") && !entry.to_string().contains("resolve/"));
+    }
 
     // Alice installs on her own client: the pull carries the catalog's source.
     let r = app
@@ -2830,7 +2848,8 @@ async fn installing_needs_manage_and_takes_catalog_ids_only() {
     let ModelCommandKind::Pull { model: spec } = command else {
         panic!("expected a pull")
     };
-    assert_eq!(spec, app.state.settings.test_model);
+    assert_eq!(&spec, app.state.catalog.get(TEST_MODEL).unwrap());
+    assert_eq!(spec, crate::models::catalog::builtin()[0].spec);
     // Asking again while it runs is the same command.
     let again = app
         .post(&format!("/api/clients/{a1}/models"), Some(&alice), install.clone())
@@ -3024,13 +3043,15 @@ async fn the_picker_lists_usable_models_on_clients_the_user_can_use() {
     );
     // Auto: the whole priority list, offered or not.
     let priority = &both["auto"]["priority"];
-    assert_eq!(ids_of(priority, "model"), vec!["qwen2.5-0.5b-instruct-q4_k_m", "echo"]);
+    assert_eq!(ids_of(priority, "model"), vec![BIG_MODEL, TEST_MODEL, "echo"]);
+    for not_on_clients in [&priority[0], &priority[1]] {
+        assert_eq!(
+            (&not_on_clients["offered"], &not_on_clients["enabled"]),
+            (&json!(false), &json!(true))
+        );
+    }
     assert_eq!(
-        (&priority[0]["offered"], &priority[0]["enabled"]),
-        (&json!(false), &json!(true))
-    );
-    assert_eq!(
-        (&priority[1]["offered"], &priority[1]["free"]),
+        (&priority[2]["offered"], &priority[2]["free"]),
         (&json!(true), &json!(true))
     );
 
@@ -3074,10 +3095,7 @@ async fn the_picker_lists_usable_models_on_clients_the_user_can_use() {
     let list = app.get("/api/chat/models", &alice).await.json;
     assert_eq!(list["models"], json!([]));
     assert_eq!(list["clients"][0]["models"], json!([]));
-    assert_eq!(
-        ids_of(&list["auto"]["priority"], "model"),
-        vec!["qwen2.5-0.5b-instruct-q4_k_m"]
-    );
+    assert_eq!(ids_of(&list["auto"]["priority"], "model"), vec![BIG_MODEL, TEST_MODEL]);
 }
 
 #[tokio::test]
@@ -3314,8 +3332,8 @@ async fn models_needing_a_newer_runtime_are_not_installed_on_older_clients() {
     let a1 = app.enroll(&alice, "alice-pc").await;
     let mut conn = app.connect(&a1);
     let catalog = app.get("/api/models/catalog", &alice).await.json;
-    assert_eq!(catalog[1]["id"], "future-model");
-    assert_eq!(catalog[1]["min_runtime_version"], "b99999");
+    assert_eq!(catalog[2]["id"], "future-model", "after the built-in entries");
+    assert_eq!(catalog[2]["min_runtime_version"], "b99999");
 
     app.state.live.set_inventory(
         &a1,
@@ -3558,9 +3576,9 @@ async fn the_priority_list_saves_resets_and_takes_in_new_catalog_entries() {
         |list: &[(&str, bool)]| -> Vec<(String, bool)> { list.iter().map(|(m, e)| (m.to_string(), *e)).collect() };
     assert_eq!(
         priority_list(&app, &alice).await,
-        pairs(&[(TEST_MODEL, true), ("echo", true)])
+        pairs(&[(BIG_MODEL, true), (TEST_MODEL, true), ("echo", true)])
     );
-    let first = app.get("/api/me/model-priority", &alice).await.json[1].clone();
+    let first = app.get("/api/me/model-priority", &alice).await.json[2].clone();
     assert_eq!(
         first,
         json!({ "model": "echo", "model_name": "Echo (test model)", "enabled": true, "offered": true, "free": true })
@@ -3570,14 +3588,18 @@ async fn the_priority_list_saves_resets_and_takes_in_new_catalog_entries() {
         .put(
             "/api/me/model-priority",
             &alice,
-            json!([{ "model": "echo", "enabled": true }, { "model": TEST_MODEL, "enabled": false }]),
+            json!([
+                { "model": "echo", "enabled": true },
+                { "model": TEST_MODEL, "enabled": false },
+                { "model": BIG_MODEL, "enabled": false }
+            ]),
         )
         .await;
     assert_eq!(saved.status, StatusCode::OK);
     assert_eq!(saved.json[0]["model"], "echo");
     assert_eq!(
         priority_list(&app, &alice).await,
-        pairs(&[("echo", true), (TEST_MODEL, false)])
+        pairs(&[("echo", true), (TEST_MODEL, false), (BIG_MODEL, false)])
     );
 
     for bad in [
@@ -3590,7 +3612,7 @@ async fn the_priority_list_saves_resets_and_takes_in_new_catalog_entries() {
     }
     assert_eq!(
         priority_list(&app, &alice).await,
-        pairs(&[("echo", true), (TEST_MODEL, false)]),
+        pairs(&[("echo", true), (TEST_MODEL, false), (BIG_MODEL, false)]),
         "unchanged"
     );
 
@@ -3598,27 +3620,34 @@ async fn the_priority_list_saves_resets_and_takes_in_new_catalog_entries() {
     let bob = app.signup("bob").await;
     assert_eq!(
         app.get("/api/me/model-priority", &bob).await.json[0]["model"],
-        TEST_MODEL
+        BIG_MODEL
     );
 
     // A new catalog entry (a bigger model) appears at its default place:
     // first, ahead of what Alice ordered.
     let mut settings = settings(&[]);
-    let mut big = settings.test_model.clone();
-    big.id = "big-7b".into();
-    big.display_name = "Big 7B".into();
-    big.meta.parameters = Some("7B".into());
-    settings.catalog_extra.push(big);
+    let mut big = crate::models::catalog::builtin()[1].clone();
+    big.spec.id = "big-7b".into();
+    big.spec.display_name = "Big 7B".into();
+    big.spec.meta.parameters = Some("70B".into());
+    big.hf = None;
+    big.origin = crate::models::catalog::Origin::File;
+    settings.catalog_file.push(big);
     let restarted = start(app.state.db.clone(), settings);
     assert_eq!(
         priority_list(&restarted, &alice).await,
-        pairs(&[("big-7b", true), ("echo", true), (TEST_MODEL, false)])
+        pairs(&[
+            ("big-7b", true),
+            ("echo", true),
+            (TEST_MODEL, false),
+            (BIG_MODEL, false)
+        ])
     );
 
     let reset = restarted.delete("/api/me/model-priority", &alice).await;
     assert_eq!(reset.status, StatusCode::OK);
     assert_eq!(
         priority_list(&restarted, &alice).await,
-        pairs(&[("big-7b", true), (TEST_MODEL, true), ("echo", true)])
+        pairs(&[("big-7b", true), (BIG_MODEL, true), (TEST_MODEL, true), ("echo", true)])
     );
 }

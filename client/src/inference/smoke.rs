@@ -2,11 +2,12 @@
 //! pinned llama.cpp CPU build, fetched and run by the client's own code,
 //! still does everything this client expects of it. It's how a weekly
 //! llama.cpp bump is tested: ignored by default, since it downloads the
-//! runtime (~25 MB) and a model (~500 MB). Run it with
+//! runtime (~25 MB) and a model (~500 MB): the built-in catalog's first
+//! entry, from `server/catalog/builtin.json`. Run it with
 //!
 //! ```text
 //! export DELEGATION_SMOKE_DIR=/tmp/smoke
-//! eval "$(grep -E '^TEST_MODEL_(ID|URL|SHA256|SIZE_BYTES)=' config.env.example | sed 's/^/export /')"
+//! eval "$(jq -r '.[0] | "TEST_MODEL_ID=\(.id)", "TEST_MODEL_URL=\(.url)", "TEST_MODEL_SHA256=\(.sha256)", "TEST_MODEL_SIZE_BYTES=\(.size_bytes)"' server/catalog/builtin.json | sed 's/^/export /')"
 //! cargo test -p delegation-client --lib smoke -- --ignored --nocapture
 //! ```
 //!

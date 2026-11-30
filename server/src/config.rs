@@ -12,6 +12,7 @@
 //! variable, rather than quietly running on something else.
 
 use crate::jobs::JobSettings;
+use crate::models::catalog::{self, CatalogItem, HfRef, Origin};
 use protocol::models::{MIN_CONTEXT, MIN_MODEL_LOAD_TIMEOUT_MS, MIN_PROGRESS_INTERVAL_MS};
 use protocol::telemetry::MIN_SAMPLER_INTERVAL_MS;
 use protocol::{valid_model_id, Backend, ClientSettings, InferenceSettings, ModelMeta, ModelSource, ModelSpec};
@@ -101,10 +102,9 @@ pub struct Settings {
     pub frontend_dir: String,
     /// Pushed to every client in `welcome`, `INFERENCE_*` included.
     pub client: ClientSettings,
-    /// `TEST_MODEL_*`: the catalog's first entry.
-    pub test_model: ModelSpec,
-    /// More catalog entries, from the JSON file at `MODEL_CATALOG_PATH`.
-    pub catalog_extra: Vec<ModelSpec>,
+    /// Catalog entries from the JSON file at `MODEL_CATALOG_PATH`, after
+    /// the built-in ones (`models::catalog::builtin`).
+    pub catalog_file: Vec<CatalogItem>,
     pub liveness_timeout: Duration,
     pub ws_ping_interval: Duration,
     pub last_seen_flush_interval: Duration,
@@ -230,12 +230,30 @@ const REPLACED_KEYS: &[(&str, &str)] = &[
     ("CLIENT_RECONNECT_MAX_BACKOFF_MS", "RECONNECT_BACKOFF_MAX_MS"),
 ];
 
+/// Keys that earlier versions read and that nothing replaces: the test
+/// model, which is now the catalog's built-in first entry. A warning, not an
+/// error, so a deployment that still sets them keeps starting.
+const RETIRED_KEYS: &[&str] = &[
+    "TEST_MODEL_ID",
+    "TEST_MODEL_NAME",
+    "TEST_MODEL_URL",
+    "TEST_MODEL_SHA256",
+    "TEST_MODEL_SIZE_BYTES",
+    "TEST_MODEL_CONTEXT",
+];
+
 /// One line per old key that's still set, for a startup warning.
 pub fn replaced_keys_in_use(lookup: impl Fn(&str) -> Option<String>) -> Vec<String> {
     REPLACED_KEYS
         .iter()
         .filter(|(old, _)| lookup(old).is_some())
         .map(|(old, new)| format!("{old} is no longer used (see {new}); remove it from config.env"))
+        .chain(RETIRED_KEYS.iter().filter(|key| lookup(key).is_some()).map(|key| {
+            format!(
+                "{key} is ignored: the catalog is now built in (server/catalog/builtin.json), \
+                 plus MODEL_CATALOG_PATH; remove it from config.env"
+            )
+        }))
         .collect()
 }
 
@@ -349,42 +367,12 @@ impl Settings {
             ));
         }
 
-        // ---- the test model (the catalog's one entry) ----
-        let test_id = p.string("TEST_MODEL_ID", DEFAULT_TEST_MODEL_ID);
-        if !valid_model_id(&test_id) {
-            p.errors.push(format!(
-                "TEST_MODEL_ID must be lowercase letters, digits, '.', '_' and '-', at most {} characters, got {test_id:?}",
-                protocol::models::MODEL_ID_MAX_LEN
-            ));
-        }
-        let test_name = p.string("TEST_MODEL_NAME", DEFAULT_TEST_MODEL_NAME);
-        if test_name.chars().count() > 200 {
-            p.errors.push("TEST_MODEL_NAME must be at most 200 characters".into());
-        }
-        let test_url = p.string("TEST_MODEL_URL", DEFAULT_TEST_MODEL_URL);
-        if !test_url.starts_with("https://")
-            || test_url.len() <= "https://".len()
-            || test_url.contains(char::is_whitespace)
-        {
-            p.errors
-                .push(format!("TEST_MODEL_URL must be an https:// URL, got {test_url:?}"));
-        }
-        let test_sha = p
-            .string("TEST_MODEL_SHA256", DEFAULT_TEST_MODEL_SHA256)
-            .to_ascii_lowercase();
-        if test_sha.len() != 64 || !test_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            p.errors
-                .push(format!("TEST_MODEL_SHA256 must be 64 hex digits, got {test_sha:?}"));
-        }
-        let test_size = p.int("TEST_MODEL_SIZE_BYTES", DEFAULT_TEST_MODEL_SIZE_BYTES, 1);
-        let test_context = p.int_in("TEST_MODEL_CONTEXT", 4_096, MIN_CONTEXT, 1 << 22);
-
-        // ---- more catalog entries ----
+        // ---- catalog: built in, then MODEL_CATALOG_PATH ----
         let catalog_path = (p.lookup)("MODEL_CATALOG_PATH").filter(|v| !v.trim().is_empty());
-        let catalog_extra = match &catalog_path {
+        let catalog_file = match &catalog_path {
             None => Vec::new(),
             Some(path) => match std::fs::read_to_string(path) {
-                Ok(text) => match catalog_from_json(&text, inf_max_tokens) {
+                Ok(text) => match catalog_from_json(&text, inf_max_tokens, Origin::File) {
                     Ok(entries) => entries,
                     Err(errors) => {
                         p.errors
@@ -398,10 +386,16 @@ impl Settings {
                 }
             },
         };
-        if catalog_extra.iter().any(|e| e.id == test_id) {
-            p.errors.push(format!(
-                "MODEL_CATALOG_PATH: an entry has the same id as TEST_MODEL_ID ({test_id})"
-            ));
+        // No overrides: a different file behind an id clients already have
+        // is exactly what ids exist to prevent.
+        for item in &catalog_file {
+            if catalog::builtin().iter().any(|b| b.spec.id == item.spec.id) {
+                p.errors.push(format!(
+                    "MODEL_CATALOG_PATH: {:?} is a built-in catalog id; built-in entries can't be replaced, \
+                     give yours a different id",
+                    item.spec.id
+                ));
+            }
         }
 
         // ---- http: origins, cookies, client IPs ----
@@ -469,13 +463,18 @@ impl Settings {
                  or every sample would be dropped"
             ));
         }
-        for (key, context) in [
-            ("INFERENCE_DEFAULT_CONTEXT", inf_context),
-            ("TEST_MODEL_CONTEXT", test_context),
-        ] {
+        let builtin_contexts = catalog::builtin().iter().map(|b| {
+            (
+                format!("the built-in model {}'s context", b.spec.id),
+                b.spec.context_length.unwrap_or(0),
+            )
+        });
+        for (what, context) in
+            std::iter::once(("INFERENCE_DEFAULT_CONTEXT".to_string(), inf_context)).chain(builtin_contexts)
+        {
             if inf_max_tokens >= context {
                 p.errors.push(format!(
-                    "INFERENCE_MAX_TOKENS ({inf_max_tokens}) must be less than {key} ({context}), \
+                    "INFERENCE_MAX_TOKENS ({inf_max_tokens}) must be less than {what} ({context}), \
                      or no prompt would fit next to the reply"
                 ));
             }
@@ -543,20 +542,7 @@ impl Settings {
                     gpu_fit_margin_mib: inf_fit_margin,
                 },
             },
-            test_model: ModelSpec {
-                id: test_id,
-                display_name: test_name,
-                backend: Backend::LlamaCpp,
-                source: ModelSource {
-                    url: test_url,
-                    sha256: test_sha,
-                    size_bytes: test_size,
-                },
-                context_length: Some(test_context),
-                meta: ModelMeta::default(),
-                min_runtime_version: None,
-            },
-            catalog_extra,
+            catalog_file,
             liveness_timeout: Duration::from_millis(liveness),
             ws_ping_interval: Duration::from_millis(ping),
             last_seen_flush_interval: Duration::from_millis(flush),
@@ -717,27 +703,38 @@ impl Settings {
                 c.inference.disk_reserve_mb,
                 if c.inference.echo_model_enabled { "on" } else { "off" }
             ),
-            format!(
-                "catalog: {} ({}, {} bytes, context {}) from {}{}",
-                self.test_model.id,
-                self.test_model.display_name,
-                self.test_model.source.size_bytes,
-                self.test_model.context_length.unwrap_or(0),
-                self.test_model.source.url,
-                if self.catalog_extra.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        ", plus {} from MODEL_CATALOG_PATH: {}",
-                        self.catalog_extra.len(),
-                        self.catalog_extra
-                            .iter()
-                            .map(|e| e.id.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                }
-            ),
+            {
+                let describe = |items: &[CatalogItem]| {
+                    items
+                        .iter()
+                        .map(|i| {
+                            format!(
+                                "{} ({}, {} bytes, context {})",
+                                i.spec.id,
+                                i.spec.display_name,
+                                i.spec.source.size_bytes,
+                                i.spec.context_length.unwrap_or(0)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let builtin = catalog::builtin();
+                format!(
+                    "catalog: {} built in: {}{}",
+                    builtin.len(),
+                    describe(builtin),
+                    if self.catalog_file.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "; plus {} from MODEL_CATALOG_PATH: {}",
+                            self.catalog_file.len(),
+                            describe(&self.catalog_file)
+                        )
+                    }
+                )
+            },
             format!(
                 "http: public origin {}, extra origins [{}], secure cookie {}, trust CF-Connecting-IP {}",
                 self.http.public_origin,
@@ -803,8 +800,8 @@ impl Settings {
     }
 }
 
-/// One entry of the `MODEL_CATALOG_PATH` file: the same fields as the
-/// `TEST_MODEL_*` settings, plus optional details.
+/// One catalog entry, in `server/catalog/builtin.json` or the
+/// `MODEL_CATALOG_PATH` file.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CatalogFileEntry {
@@ -823,20 +820,24 @@ struct CatalogFileEntry {
     parameters: Option<String>,
     #[serde(default)]
     quantization: Option<String>,
+    /// Where it lives on the Hugging Face Hub. When set, `url` must be the
+    /// one it implies, so the two can't drift apart.
+    #[serde(default)]
+    hf: Option<HfRef>,
 }
 
-/// The `MODEL_CATALOG_PATH` file: a JSON array of entries, checked like
-/// the `TEST_MODEL_*` settings. Every problem is reported.
-pub fn catalog_from_json(text: &str, max_tokens: u32) -> Result<Vec<ModelSpec>, Vec<String>> {
+/// A catalog file (built in, or at `MODEL_CATALOG_PATH`): a JSON array of
+/// entries, every one checked the same way. Every problem is reported.
+pub fn catalog_from_json(text: &str, max_tokens: u32, origin: Origin) -> Result<Vec<CatalogItem>, Vec<String>> {
     let entries: Vec<CatalogFileEntry> = serde_json::from_str(text).map_err(|e| vec![format!("invalid JSON: {e}")])?;
     let mut errors = Vec::new();
-    let mut specs: Vec<ModelSpec> = Vec::new();
+    let mut items: Vec<CatalogItem> = Vec::new();
     for (i, e) in entries.into_iter().enumerate() {
         let at = format!("entry {} ({:?})", i + 1, e.id);
         if !valid_model_id(&e.id) {
             errors.push(format!("{at}: id must be lowercase letters, digits, '.', '_' and '-'"));
         }
-        if specs.iter().any(|s| s.id == e.id) {
+        if items.iter().any(|i| i.spec.id == e.id) {
             errors.push(format!("{at}: the id is used twice"));
         }
         if e.name.is_empty() || e.name.chars().count() > 200 {
@@ -865,7 +866,14 @@ pub fn catalog_from_json(text: &str, max_tokens: u32) -> Result<Vec<ModelSpec>, 
                 errors.push(format!("{at}: min_runtime_version must look like \"b12110\""));
             }
         }
-        specs.push(ModelSpec {
+        if let Some(hf) = &e.hf {
+            let problems = hf.problems();
+            if problems.is_empty() && e.url != hf.url() {
+                errors.push(format!("{at}: url must be {} to match hf", hf.url()));
+            }
+            errors.extend(problems.into_iter().map(|problem| format!("{at}: {problem}")));
+        }
+        let spec = ModelSpec {
             id: e.id,
             display_name: e.name,
             backend: Backend::LlamaCpp,
@@ -881,24 +889,15 @@ pub fn catalog_from_json(text: &str, max_tokens: u32) -> Result<Vec<ModelSpec>, 
                 quantization: e.quantization,
             },
             min_runtime_version: e.min_runtime_version,
-        });
+        };
+        items.push(CatalogItem { spec, hf: e.hf, origin });
     }
     if errors.is_empty() {
-        Ok(specs)
+        Ok(items)
     } else {
         Err(errors)
     }
 }
-
-/// The test model's defaults: Qwen2.5 0.5B Instruct, Q4_K_M, from Qwen's own
-/// Hugging Face repository. The size and SHA-256 (the file's LFS object id)
-/// were checked against Hugging Face.
-pub const DEFAULT_TEST_MODEL_ID: &str = "qwen2.5-0.5b-instruct-q4_k_m";
-pub const DEFAULT_TEST_MODEL_NAME: &str = "Qwen2.5 0.5B Instruct (Q4_K_M)";
-pub const DEFAULT_TEST_MODEL_URL: &str =
-    "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf";
-pub const DEFAULT_TEST_MODEL_SHA256: &str = "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db";
-pub const DEFAULT_TEST_MODEL_SIZE_BYTES: u64 = 491_400_032;
 
 fn hours(n: u64) -> Duration {
     Duration::from_secs(n.saturating_mul(3600))
@@ -1088,10 +1087,7 @@ mod tests {
         assert!(!s.debug_logging);
         assert_eq!(s.client, ClientSettings::default());
         assert_eq!(s.client.inference, InferenceSettings::default());
-        assert_eq!(s.test_model.id, "qwen2.5-0.5b-instruct-q4_k_m");
-        assert_eq!(s.test_model.source.size_bytes, 491_400_032);
-        assert_eq!(s.test_model.context_length, Some(4_096));
-        assert!(s.test_model.source.url.starts_with("https://huggingface.co/Qwen/"));
+        assert!(s.catalog_file.is_empty(), "only the built-in catalog");
         assert_eq!(s.liveness_timeout, Duration::from_millis(4_000));
         assert_eq!(s.ws_ping_interval, Duration::from_millis(2_000));
         assert_eq!(s.last_seen_flush_interval, Duration::from_millis(30_000));
@@ -1369,7 +1365,7 @@ mod tests {
         let s = Settings::parse(|key| file.get(key).cloned()).expect("config.env.example is valid");
         let defaults = parse(&[]).unwrap();
         assert_eq!(s.client, defaults.client, "the pushed values, inference included");
-        assert_eq!(s.test_model, defaults.test_model);
+        assert_eq!(s.catalog_file, defaults.catalog_file);
         assert_eq!(s.chat, defaults.chat);
         assert_eq!(s.jobs, defaults.jobs);
         assert_eq!(s.db_backups, defaults.db_backups);
@@ -1411,7 +1407,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_files_are_checked_like_the_test_model() {
+    fn catalog_files_are_checked() {
         let entry = |extra: serde_json::Value| {
             let mut e = serde_json::json!({
                 "id": "qwen2.5-7b-instruct-q4_k_m",
@@ -1426,12 +1422,13 @@ mod tests {
             }
             serde_json::Value::Array(vec![e]).to_string()
         };
-        let ok = catalog_from_json(&entry(serde_json::json!({})), 2048).unwrap();
-        assert_eq!(ok[0].source.size_bytes, 4_683_074_240);
-        assert_eq!(ok[0].context_length, Some(8192));
-        assert_eq!(ok[0].min_runtime_version, None);
+        let ok = catalog_from_json(&entry(serde_json::json!({})), 2048, Origin::File).unwrap();
+        assert_eq!(ok[0].spec.source.size_bytes, 4_683_074_240);
+        assert_eq!(ok[0].spec.context_length, Some(8192));
+        assert_eq!(ok[0].spec.min_runtime_version, None);
+        assert_eq!((ok[0].hf.as_ref(), ok[0].origin), (None, Origin::File));
         let bad = |extra: serde_json::Value, expect: &str| {
-            let errors = catalog_from_json(&entry(extra), 2048).unwrap_err();
+            let errors = catalog_from_json(&entry(extra), 2048, Origin::File).unwrap_err();
             assert!(errors.iter().any(|e| e.contains(expect)), "{expect}: {errors:?}");
         };
         bad(serde_json::json!({ "id": "../x" }), "id must be");
@@ -1444,25 +1441,78 @@ mod tests {
             "min_runtime_version",
         );
         bad(serde_json::json!({ "surprise": 1 }), "unknown field");
+
+        // hf: checked, and must agree with the url.
+        let hf = |repo: &str, file: &str| serde_json::json!({ "hf": { "repo": repo, "file": file } });
+        let with_hf = catalog_from_json(
+            &entry(hf(
+                "bartowski/Qwen2.5-7B-Instruct-GGUF",
+                "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+            )),
+            2048,
+            Origin::File,
+        )
+        .unwrap();
+        assert_eq!(
+            with_hf[0].hf.as_ref().unwrap().repo,
+            "bartowski/Qwen2.5-7B-Instruct-GGUF"
+        );
+        bad(hf("bartowski", "Qwen2.5-7B-Instruct-Q4_K_M.gguf"), "hf.repo");
+        bad(
+            hf("bartowski/Qwen2.5-7B-Instruct-GGUF", "Qwen2.5-7B-Instruct-Q4_K_M.bin"),
+            "hf.file",
+        );
+        bad(
+            hf(
+                "bartowski/Qwen2.5-7B-Instruct-GGUF",
+                "sub/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+            ),
+            "hf.file",
+        );
+        bad(
+            hf(
+                "bartowski/Qwen2.5-7B-Instruct-GGUF",
+                "..Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+            ),
+            "hf.file",
+        );
+        bad(
+            hf(
+                "someone-else/Qwen2.5-7B-Instruct-GGUF",
+                "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+            ),
+            "to match hf",
+        );
+        bad(
+            serde_json::json!({ "hf": {
+                "repo": "bartowski/Qwen2.5-7B-Instruct-GGUF",
+                "file": "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+                "revision": "0123456789abcdef0123456789abcdef01234567"
+            } }),
+            "resolve/0123456789abcdef0123456789abcdef01234567/",
+        );
+        bad(
+            serde_json::json!({ "hf": { "repo": "a/b", "file": "c.gguf", "extra": 1 } }),
+            "unknown field",
+        );
         let twice = format!(
             "[{0},{0}]",
             entry(serde_json::json!({}))
                 .trim_start_matches('[')
                 .trim_end_matches(']')
         );
-        assert!(catalog_from_json(&twice, 2048).unwrap_err()[0].contains("used twice"));
+        assert!(catalog_from_json(&twice, 2048, Origin::File).unwrap_err()[0].contains("used twice"));
         let errors = parse(&[("MODEL_CATALOG_PATH", "/nonexistent/catalog.json")]).unwrap_err();
         assert!(errors.iter().any(|e| e.contains("MODEL_CATALOG_PATH")), "{errors:?}");
     }
 
     #[test]
-    fn inference_and_test_model_settings_are_validated() {
+    fn inference_settings_are_validated() {
         let s = parse(&[
             ("INFERENCE_MAX_CONCURRENT", "2"),
             ("INFERENCE_THREADS", "8"),
             ("INFERENCE_IDLE_UNLOAD_SECS", "0"),
             ("INFERENCE_ECHO_MODEL", "true"),
-            ("TEST_MODEL_SHA256", &"AB".repeat(32)),
         ])
         .unwrap();
         assert_eq!(s.client.inference.max_concurrent, 2);
@@ -1473,7 +1523,6 @@ mod tests {
             !parse(&[]).unwrap().client.inference.echo_model_enabled,
             "off by default"
         );
-        assert_eq!(s.test_model.source.sha256, "ab".repeat(32), "normalised to lowercase");
 
         rejects(&[("INFERENCE_MAX_CONCURRENT", "0")], "INFERENCE_MAX_CONCURRENT");
         rejects(&[("INFERENCE_MAX_CONCURRENT", "65")], "INFERENCE_MAX_CONCURRENT");
@@ -1483,14 +1532,69 @@ mod tests {
             "INFERENCE_PROGRESS_INTERVAL_MS",
         );
         rejects(&[("INFERENCE_ECHO_MODEL", "maybe")], "INFERENCE_ECHO_MODEL");
-        rejects(&[("TEST_MODEL_ID", "../escape")], "TEST_MODEL_ID");
-        rejects(&[("TEST_MODEL_ID", "Qwen")], "TEST_MODEL_ID");
-        rejects(&[("TEST_MODEL_URL", "http://example.com/m.gguf")], "TEST_MODEL_URL");
-        rejects(&[("TEST_MODEL_SHA256", "abc")], "TEST_MODEL_SHA256");
-        rejects(&[("TEST_MODEL_SIZE_BYTES", "0")], "TEST_MODEL_SIZE_BYTES");
-        // The reply has to leave room for a prompt.
-        rejects(&[("TEST_MODEL_CONTEXT", "2048")], "INFERENCE_MAX_TOKENS");
-        assert_eq!(parse(&[("INFERENCE_MAX_TOKENS", "4096")]).unwrap_err().len(), 2);
+        // The reply has to leave room for a prompt, in INFERENCE_DEFAULT_CONTEXT
+        // and in the built-in 0.5B model's 4096 tokens (the 7B has 8192).
+        let errors = parse(&[("INFERENCE_MAX_TOKENS", "4096")]).unwrap_err();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[1].contains("qwen2.5-0.5b-instruct-q4_k_m"), "{errors:?}");
+    }
+
+    #[test]
+    fn test_model_keys_are_ignored_with_a_warning() {
+        let set = [
+            ("TEST_MODEL_ID", "something-else"),
+            ("TEST_MODEL_URL", "not even a url"),
+        ];
+        let lines = replaced_keys_in_use(|k| set.iter().find(|(key, _)| *key == k).map(|(_, v)| v.to_string()));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines.iter().all(|l| l.contains("ignored") && l.contains("built in")),
+            "{lines:?}"
+        );
+        // Not an error, and the catalog is the built-in one regardless.
+        let s = parse(&set).unwrap();
+        assert!(s.catalog_file.is_empty());
+        let catalog = crate::models::catalog::Catalog::from_settings(&s);
+        assert!(catalog.get("something-else").is_none());
+        assert!(catalog.get("qwen2.5-0.5b-instruct-q4_k_m").is_some());
+    }
+
+    #[test]
+    fn catalog_file_entries_come_after_the_builtin_ones_and_cant_replace_them() {
+        let dir = std::env::temp_dir().join(format!("delegation-config-catalog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, id: &str| {
+            let path = dir.join(name);
+            let entry = serde_json::json!([{
+                "id": id,
+                "name": "Some model",
+                "url": "https://example.com/m.gguf",
+                "sha256": "ab".repeat(32),
+                "size_bytes": 10
+            }]);
+            std::fs::write(&path, entry.to_string()).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let distinct = write("distinct.json", "some-model");
+        let clash = write("clash.json", "qwen2.5-7b-instruct-q4_k_m");
+        let s = parse(&[("MODEL_CATALOG_PATH", &distinct)]).unwrap();
+        let ids: Vec<String> = crate::models::catalog::Catalog::from_settings(&s)
+            .list()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "qwen2.5-0.5b-instruct-q4_k_m",
+                "qwen2.5-7b-instruct-q4_k_m",
+                "some-model"
+            ]
+        );
+        let errors = parse(&[("MODEL_CATALOG_PATH", &clash)]).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("built-in catalog id"), "{errors:?}");
     }
 
     #[test]

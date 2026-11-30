@@ -130,9 +130,9 @@ function, `models::priority::default_priority`:
 3. then catalog order.
 
 Models without a parameter count come after those with one, and `echo` is
-always last. With today's catalog that's a 7B model first (from
-`MODEL_CATALOG_PATH`, if it's configured), then the 0.5B test model (whose
-catalog entry has no parameter count), then `echo`.
+always last. With today's built-in catalog that's the 7B model first, then
+the 0.5B (both entries have a parameter count and quantization), then
+`echo`.
 
 `GET /api/me/model-priority` returns the list, in order, as
 `[{ model, model_name, enabled, offered, free }]`: `offered` when at least

@@ -1,7 +1,7 @@
 // Display formatting for the hardware specs clients report. The server
 // passes raw units through untouched; everything human-readable is here.
 
-import type { Cpu, Disk, Gpu, HardwareSpecs, Memory } from '../api'
+import type { CatalogEntry, Cpu, Disk, Gpu, HardwareSpecs, Memory } from '../api'
 
 export const MISSING = '—'
 
@@ -13,6 +13,13 @@ const GIB = 1024 ** 3
 /** Binary GB with one decimal, for usage captions: 12025908428 -> "11.2". */
 export function formatGib(bytes: number): string {
   return (bytes / GIB).toFixed(1)
+}
+
+/** A catalog entry's details, missing parts left out: "7B · Q4_K_M · 4.4 GiB". */
+export function formatCatalogDetails(entry: CatalogEntry): string {
+  return [entry.meta.parameters, entry.meta.quantization, `${formatGib(entry.size_bytes)} GiB`]
+    .filter((part): part is string => Boolean(part))
+    .join(' · ')
 }
 
 /** 600 -> "10 minutes", 90 -> "90 seconds", 3600 -> "1 hour". */

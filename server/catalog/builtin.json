@@ -1,0 +1,26 @@
+[
+  {
+    "id": "qwen2.5-0.5b-instruct-q4_k_m",
+    "name": "Qwen2.5 0.5B Instruct (Q4_K_M)",
+    "url": "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+    "sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+    "size_bytes": 491400032,
+    "context": 4096,
+    "family": "qwen2.5",
+    "parameters": "0.5B",
+    "quantization": "Q4_K_M",
+    "hf": { "repo": "Qwen/Qwen2.5-0.5B-Instruct-GGUF", "file": "qwen2.5-0.5b-instruct-q4_k_m.gguf" }
+  },
+  {
+    "id": "qwen2.5-7b-instruct-q4_k_m",
+    "name": "Qwen2.5 7B Instruct (Q4_K_M)",
+    "url": "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+    "sha256": "65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423",
+    "size_bytes": 4683074240,
+    "context": 8192,
+    "family": "qwen2.5",
+    "parameters": "7B",
+    "quantization": "Q4_K_M",
+    "hf": { "repo": "bartowski/Qwen2.5-7B-Instruct-GGUF", "file": "Qwen2.5-7B-Instruct-Q4_K_M.gguf" }
+  }
+]

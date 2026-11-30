@@ -31,9 +31,10 @@ the client, through the server, to the browser.
 **Models**
 - A client card's *Models* section installs, cancels and deletes models.
   It shows download progress, disk use and the llama.cpp runtime's state.
-- Models come from a server-side catalog: one test model, Qwen2.5 0.5B
-  Instruct (Q4_K_M), set in `config.env`, plus any in the JSON file at
-  `MODEL_CATALOG_PATH`. Browsers only ever send a catalog id: the URL and
+- Models come from a server-side catalog: two built-in test models,
+  Qwen2.5 0.5B and 7B Instruct (Q4_K_M), from `server/catalog/builtin.json`
+  (compiled in), plus any in the JSON file at `MODEL_CATALOG_PATH`, until
+  the Hugging Face catalog replaces them. Browsers only ever send a catalog id: the URL and
   SHA-256 never come from the browser. An entry can name the oldest
   llama.cpp that runs it; older clients aren't offered it.
 - Clients download over HTTPS only, resume interrupted downloads, and check

@@ -57,6 +57,8 @@ pub enum ModelState {
 
 /// Descriptive details the suggestion engine and the dashboard use. All
 /// optional: a model without them still works.
+///
+/// No `deny_unknown_fields`: servers add fields that older clients must ignore.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct ModelMeta {
@@ -292,6 +294,8 @@ pub struct ModelSource {
 }
 
 /// A model the server wants on a client.
+///
+/// No `deny_unknown_fields`: servers add fields that older clients must ignore.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ModelSpec {
     pub id: String,
@@ -453,6 +457,25 @@ impl InferenceSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A newer server may send fields this client doesn't know (say, a
+    /// model's layer count for fit estimates): a pull must still parse.
+    #[test]
+    fn model_specs_with_unknown_fields_still_parse() {
+        let spec: ModelSpec = serde_json::from_value(serde_json::json!({
+            "id": "qwen2.5-7b-instruct-q4_k_m",
+            "display_name": "Qwen2.5 7B Instruct (Q4_K_M)",
+            "backend": "llama_cpp",
+            "source": { "url": "https://example.com/m.gguf", "sha256": "ab".repeat(32), "size_bytes": 10 },
+            "context_length": 8192,
+            "meta": { "parameters": "7B", "quantization": "Q4_K_M", "layer_count": 28, "kv_heads": 4 },
+            "added_later": { "anything": true }
+        }))
+        .expect("unknown fields are ignored");
+        assert_eq!(spec.meta.parameters.as_deref(), Some("7B"));
+        assert_eq!(spec.meta.quantization.as_deref(), Some("Q4_K_M"));
+        assert_eq!(spec.context_length, Some(8192));
+    }
 
     #[test]
     fn model_ids_are_checked() {
