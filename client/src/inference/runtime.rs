@@ -17,7 +17,7 @@
 //! to load a model, is marked failed and skipped until the client restarts
 //! or the server selects it again.
 
-use super::process;
+use super::diag;
 use super::select;
 use super::store::{self, Download, FreeSpaceFn, PullError};
 use log::{info, warn};
@@ -26,11 +26,10 @@ use protocol::{Backend, LlamaCppVersion, RuntimeInfo, RuntimeState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // ---------------- the pins: data, not code ----------------
 
@@ -529,6 +528,9 @@ impl Runtime {
                 result?
             }
         };
+        if variant == "cpu" {
+            check_cpu_build(&exe);
+        }
         if variant != "cpu" && !self.state().devices.contains_key(variant) {
             let devices = probe(&exe, variant).map_err(PullError::Failed)?;
             info!(target: "runtime", "llama.cpp {variant} sees: {}", devices.join(", "));
@@ -753,56 +755,15 @@ pub fn parse_devices(output: &str, variant: &str) -> Vec<String> {
         .collect()
 }
 
-/// Runs `exe --list-devices`: the GPUs it can use, or why it can't.
+/// Runs `exe --list-devices`: the GPUs it can use, or why it can't. Every
+/// run is logged (`runtime-diag`); a crash is investigated (`diag.rs`) and
+/// the findings are added to the error.
 pub fn probe(exe: &Path, variant: &str) -> Result<Vec<String>, String> {
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--list-devices")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    if let Some(dir) = exe.parent() {
-        cmd.current_dir(dir);
-    }
-    process::before_spawn(&mut cmd);
-    let mut child = cmd.spawn().map_err(|e| format!("couldn't start it: {e}"))?;
-    process::after_spawn_std(&child);
-    let read = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            if let Some(pipe) = pipe {
-                let _ = pipe.take(256 * 1024).read_to_string(&mut text);
-            }
-            text
-        })
-    };
-    let stdout = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let stderr = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() >= PROBE_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => return Err(format!("couldn't wait for it: {e}")),
-        }
-    };
-    let out = stdout.join().unwrap_or_default();
-    let err = stderr.join().unwrap_or_default();
-    let tail = || {
-        let all = format!("{err}\n{out}");
-        let lines: Vec<&str> = all.lines().filter(|l| !l.trim().is_empty()).collect();
-        let tail = lines[lines.len().saturating_sub(12)..].join("\n");
-        if tail.is_empty() {
-            "(it printed nothing)".to_string()
-        } else {
-            tail
-        }
-    };
-    let Some(status) = status else {
+    let started = std::time::SystemTime::now();
+    let run = diag::run_list_devices(exe, PROBE_TIMEOUT)?;
+    diag::log_run(variant, exe, &run);
+    let tail = || run.tail(12);
+    let Some(status) = run.status else {
         return Err(format!(
             "--list-devices didn't finish within {} s. Its output:\n{}",
             PROBE_TIMEOUT.as_secs(),
@@ -810,9 +771,20 @@ pub fn probe(exe: &Path, variant: &str) -> Result<Vec<String>, String> {
         ));
     };
     if !status.success() {
-        return Err(format!("--list-devices failed ({status}). Its output:\n{}", tail()));
+        // The inventory shows the first line (all of it on hover), so the
+        // diagnosis goes there.
+        let diagnosis = if run.crashed() {
+            format!(" Diagnosis: {}.", diag::investigate_crash(variant, exe, &run, started))
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "--list-devices failed ({}).{diagnosis} Its output:\n{}",
+            diag::describe_exit(&status),
+            tail()
+        ));
     }
-    let devices = parse_devices(&out, variant);
+    let devices = parse_devices(&run.out, variant);
     if devices.is_empty() {
         return Err(format!(
             "it found no {} GPU (a missing driver{}, or no GPU access in a container?). Its output:\n{}",
@@ -822,6 +794,29 @@ pub fn probe(exe: &Path, variant: &str) -> Result<Vec<String>, String> {
         ));
     }
     Ok(devices)
+}
+
+/// Diagnostics only: runs the CPU build's `--list-devices` once per client
+/// run, so the log shows whether the CPU build starts at all (it's never
+/// checked otherwise), and investigates if it crashes. Changes nothing.
+fn check_cpu_build(exe: &Path) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let started = std::time::SystemTime::now();
+    match diag::run_list_devices(exe, PROBE_TIMEOUT) {
+        Ok(run) => {
+            diag::log_run("cpu", exe, &run);
+            if run.crashed() {
+                let found = diag::investigate_crash("cpu", exe, &run, started);
+                warn!(target: "runtime-diag", "the CPU build crashes too ({}): {found}", run.outcome());
+            } else {
+                info!(target: "runtime-diag", "the CPU build starts fine ({})", run.outcome());
+            }
+        }
+        Err(e) => warn!(target: "runtime-diag", "couldn't check the CPU build: {e}"),
+    }
 }
 
 // ---------------- unpacking ----------------
