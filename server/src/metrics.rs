@@ -20,6 +20,9 @@ pub fn validate(m: &Metrics, limits: &MetricsLimits) -> Result<(), String> {
     if let (Some(used), Some(total)) = (m.swap_used_bytes, m.swap_total_bytes) {
         used_within_total("swap", used, total)?;
     }
+    if let Some(celsius) = m.cpu_temp_celsius {
+        temperature("cpu_temp_celsius", celsius)?;
+    }
     if m.gpus.len() > limits.max_gpus {
         return Err(format!("{} GPUs listed, more than {}", m.gpus.len(), limits.max_gpus));
     }
@@ -38,6 +41,9 @@ pub fn validate(m: &Metrics, limits: &MetricsLimits) -> Result<(), String> {
                 return Err(format!("gpus[{i}].power_watts is {watts}"));
             }
         }
+        if let Some(celsius) = gpu.temp_celsius {
+            temperature(&format!("gpus[{i}].temp_celsius"), celsius)?;
+        }
     }
     Ok(())
 }
@@ -47,6 +53,16 @@ fn percent(field: &str, value: f32) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("{field} is {value}, outside 0-100"))
+    }
+}
+
+/// The range the client already filters its readings to: anything outside
+/// it is a broken sensor or a broken sender, not a hot machine.
+fn temperature(field: &str, value: f32) -> Result<(), String> {
+    if value.is_finite() && (-40.0..=150.0).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!("{field} is {value}, outside -40-150"))
     }
 }
 
@@ -78,6 +94,7 @@ mod tests {
             vram_used_bytes: 1,
             vram_total_bytes: 2,
             power_watts: Some(100.0),
+            temp_celsius: Some(70.0),
         }
     }
 
@@ -90,6 +107,7 @@ mod tests {
             swap_total_bytes: Some(10),
             swap_used_bytes: Some(10),
             gpus: vec![gpu()],
+            cpu_temp_celsius: Some(55.0),
         }
     }
 
@@ -106,10 +124,25 @@ mod tests {
         m.cpu_percent = 100.0;
         m.gpus[0].utilisation_percent = 0.0;
         m.gpus[0].power_watts = None;
+        m.gpus[0].temp_celsius = Some(150.0);
+        m.cpu_temp_celsius = Some(-40.0);
         m.swap_total_bytes = None;
         m.swap_used_bytes = None;
         m.gpus.push(gpu());
         assert!(validate(&m, &LIMITS).is_ok());
+        // A missing temperature is fine: most Windows machines have none.
+        m.cpu_temp_celsius = None;
+        m.gpus[0].temp_celsius = None;
+        assert!(validate(&m, &LIMITS).is_ok());
+    }
+
+    #[test]
+    fn rejects_impossible_temperatures() {
+        assert!(rejected(|m| m.cpu_temp_celsius = Some(150.5)).contains("cpu_temp_celsius"));
+        assert!(rejected(|m| m.cpu_temp_celsius = Some(-41.0)).contains("cpu_temp_celsius"));
+        assert!(rejected(|m| m.cpu_temp_celsius = Some(f32::NAN)).contains("cpu_temp_celsius"));
+        assert!(rejected(|m| m.gpus[0].temp_celsius = Some(200.0)).contains("gpus[0].temp_celsius"));
+        assert!(rejected(|m| m.gpus[0].temp_celsius = Some(f32::INFINITY)).contains("gpus[0].temp_celsius"));
     }
 
     #[test]

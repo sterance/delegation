@@ -97,6 +97,7 @@ pub struct Settings {
     pub db_path: String,
     /// Pre-migration backups to keep next to the database.
     pub db_migration_backups_keep: usize,
+    pub db_backups: BackupSettings,
     pub frontend_dir: String,
     /// Pushed to every client in `welcome`, `INFERENCE_*` included.
     pub client: ClientSettings,
@@ -178,6 +179,15 @@ pub struct ChatSettings {
     pub max_active_replies_per_user: usize,
 }
 
+/// `DB_BACKUP_*`: the backups the server takes on a schedule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackupSettings {
+    /// Zero turns scheduled backups off.
+    pub interval: Duration,
+    pub keep: usize,
+    pub dir: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MetricsLimits {
     /// Ring buffer length per client, and the graph width in samples.
@@ -256,6 +266,14 @@ impl Settings {
         let auth_timeout_ms = p.int("SERVER_AUTH_TIMEOUT_MS", 5_000, 1);
         let db_path = p.string("DB_PATH", "data/delegation.db");
         let db_migration_backups_keep = p.int("DB_MIGRATION_BACKUPS_KEEP", 3, 1);
+        let backup_hours = p.int_in("DB_BACKUP_INTERVAL_HOURS", 24, 0, 168);
+        let backups_keep = p.int_in("DB_BACKUP_KEEP", 7, 1, 100);
+        // Next to the database by default, so it's inside the data volume.
+        let default_backup_dir = match std::path::Path::new(&db_path).parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.join("backups"),
+            _ => std::path::PathBuf::from("backups"),
+        };
+        let backup_dir = p.string("DB_BACKUP_DIR", &default_backup_dir.to_string_lossy());
         let frontend_dir = p.string("FRONTEND_DIR", "frontend/dist");
 
         // ---- tick and liveness ----
@@ -499,6 +517,11 @@ impl Settings {
             auth_timeout: Duration::from_millis(auth_timeout_ms),
             db_path,
             db_migration_backups_keep: db_migration_backups_keep as usize,
+            db_backups: BackupSettings {
+                interval: Duration::from_secs(u64::from(backup_hours) * 3_600),
+                keep: backups_keep as usize,
+                dir: backup_dir,
+            },
             frontend_dir,
             client: ClientSettings {
                 tick_interval_ms: tick,
@@ -619,6 +642,16 @@ impl Settings {
                 self.db_migration_backups_keep,
                 self.frontend_dir
             ),
+            if self.db_backups.interval.is_zero() {
+                "scheduled db backups: off".to_string()
+            } else {
+                format!(
+                    "scheduled db backups: every {} h to {}, keeping {}",
+                    self.db_backups.interval.as_secs() / 3_600,
+                    self.db_backups.dir,
+                    self.db_backups.keep
+                )
+            },
             format!(
                 "pushed to clients: tick {} ms, sampler {} ms, sample max age {} ms, server silence timeout {} ms, \
                  reconnect backoff {}..{} ms",
@@ -1339,6 +1372,42 @@ mod tests {
         assert_eq!(s.test_model, defaults.test_model);
         assert_eq!(s.chat, defaults.chat);
         assert_eq!(s.jobs, defaults.jobs);
+        assert_eq!(s.db_backups, defaults.db_backups);
+    }
+
+    #[test]
+    fn backup_settings_have_ranges_and_default_to_the_data_dir() {
+        let s = parse(&[]).unwrap();
+        assert_eq!(
+            s.db_backups,
+            BackupSettings {
+                interval: Duration::from_secs(24 * 3_600),
+                keep: 7,
+                dir: "data/backups".into(),
+            }
+        );
+        let s = parse(&[("DB_PATH", "/app/data/delegation.db")]).unwrap();
+        assert_eq!(s.db_backups.dir, "/app/data/backups");
+        let s = parse(&[("DB_PATH", "delegation.db")]).unwrap();
+        assert_eq!(s.db_backups.dir, "backups");
+        let s = parse(&[
+            ("DB_BACKUP_INTERVAL_HOURS", "0"),
+            ("DB_BACKUP_KEEP", "100"),
+            ("DB_BACKUP_DIR", "/backups"),
+        ])
+        .unwrap();
+        assert_eq!(
+            s.db_backups,
+            BackupSettings {
+                interval: Duration::ZERO,
+                keep: 100,
+                dir: "/backups".into(),
+            }
+        );
+        assert!(parse(&[("DB_BACKUP_INTERVAL_HOURS", "168")]).is_ok());
+        rejects(&[("DB_BACKUP_INTERVAL_HOURS", "169")], "DB_BACKUP_INTERVAL_HOURS");
+        rejects(&[("DB_BACKUP_KEEP", "0")], "DB_BACKUP_KEEP");
+        rejects(&[("DB_BACKUP_KEEP", "101")], "DB_BACKUP_KEEP");
     }
 
     #[test]

@@ -33,6 +33,8 @@ pub struct Sample {
     pub swap_total_bytes: Option<u64>,
     pub swap_used_bytes: Option<u64>,
     pub gpus: Vec<GpuMetrics>,
+    /// `null` when the client has no readable CPU sensor.
+    pub cpu_temp_celsius: Option<f32>,
 }
 
 /// Handed to a connection task when it registers. `kick` fires when the
@@ -268,6 +270,7 @@ impl Live {
             swap_total_bytes: m.swap_total_bytes,
             swap_used_bytes: m.swap_used_bytes,
             gpus: m.gpus,
+            cpu_temp_celsius: m.cpu_temp_celsius,
         });
         SampleOutcome::Accepted { seq }
     }
@@ -363,6 +366,7 @@ mod tests {
             swap_total_bytes: None,
             swap_used_bytes: None,
             gpus: vec![],
+            cpu_temp_celsius: None,
         }
     }
 

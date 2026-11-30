@@ -9,6 +9,7 @@
 //! on startup by the migrations in [`migrations`], after a backup.
 
 mod migrations;
+pub mod scheduled;
 
 use anyhow::{bail, Context, Result};
 use rusqlite::{Connection, OptionalExtension};

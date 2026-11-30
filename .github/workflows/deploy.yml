@@ -18,6 +18,7 @@ jobs:
       dockerfile: "Dockerfile"
       build_target: "server"
       data_dir: "/app/data"
+      tmpfs: "/tmp"
       subdomain: "llm"
       health_path: "/api/health"
       image: ${{ inputs.image }}

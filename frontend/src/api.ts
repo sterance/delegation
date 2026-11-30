@@ -204,6 +204,8 @@ export interface Sample {
   swap_used_bytes: number | null
   /** NVIDIA GPUs only; empty when there are none. */
   gpus: GpuSample[]
+  /** °C. Null when the client has no readable CPU sensor (usual on Windows). */
+  cpu_temp_celsius: number | null
 }
 
 export interface GpuSample {
@@ -213,6 +215,8 @@ export interface GpuSample {
   vram_total_bytes: number
   /** Null when the driver doesn't report power for this GPU. */
   power_watts: number | null
+  /** °C. Null when the driver doesn't report this GPU's temperature. */
+  temp_celsius: number | null
 }
 
 // Mirror of `DashboardConfig` in server/src/config.rs: the DASHBOARD_* values

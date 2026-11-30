@@ -243,6 +243,7 @@ async fn serve(settings: Settings) -> ExitCode {
 
     tokio::spawn(flush_loop(state.clone()));
     tokio::spawn(cleanup_loop(state.clone()));
+    tokio::spawn(backup_loop(state.settings.clone()));
 
     // The built React dashboard (`npm run build` in frontend/). Default is
     // relative so it resolves both from the repo root natively and from
@@ -339,6 +340,52 @@ pub async fn flush_last_seen(state: &AppState, only: Option<&str>) {
         Err(e) => {
             log(format!("[last_seen] flush failed, will retry: {e:#}"));
             state.live.mark_dirty(&rows);
+        }
+    }
+}
+
+/// A scheduled backup every `DB_BACKUP_INTERVAL_HOURS`. The first is one
+/// interval after start, not at start, so a server stuck in a crash loop
+/// doesn't fill the disk with backups. A failure is logged and tried again
+/// at the next interval; it never stops the server.
+async fn backup_loop(settings: Arc<Settings>) {
+    let backups = settings.db_backups.clone();
+    if backups.interval.is_zero() || settings.db_path == ":memory:" {
+        return;
+    }
+    let start = tokio::time::Instant::now() + backups.interval;
+    let mut interval = tokio::time::interval_at(start, backups.interval);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let db_path = settings.db_path.clone();
+        let backups = backups.clone();
+        let started = std::time::Instant::now();
+        let result = tokio::task::spawn_blocking(move || {
+            db::scheduled::write(
+                &db_path,
+                std::path::Path::new(&backups.dir),
+                backups.keep,
+                SystemTime::now(),
+            )
+        })
+        .await;
+        match result {
+            Ok(Ok(written)) => {
+                log(format!(
+                    "[db] scheduled backup written to {} ({} bytes, {} ms)",
+                    written.path.display(),
+                    written.bytes,
+                    started.elapsed().as_millis()
+                ));
+                for old in written.deleted {
+                    log(format!("[db] deleted old backup {}", old.display()));
+                }
+            }
+            Ok(Err(e)) => log(format!("[db] scheduled backup failed, will retry next interval: {e:#}")),
+            Err(e) => log(format!(
+                "[db] scheduled backup task panicked, will retry next interval: {e}"
+            )),
         }
     }
 }

@@ -21,13 +21,22 @@ function series(slots: History['slots'], pick: (s: Sample) => number | null | un
   return slots.map((s) => (s ? (pick(s) ?? null) : null))
 }
 
+/** Rounded °C, or null when there's no reading. */
+function celsius(value: number | null | undefined): number | null {
+  return value != null ? Math.round(value) : null
+}
+
 function cpuGraph(slots: History['slots'], latest: Sample | null): GraphSpec {
   const cpu = latest ? Math.round(latest.cpu_percent) : null
+  const temp = celsius(latest?.cpu_temp_celsius)
   return {
     key: 'cpu',
     values: series(slots, (s) => s.cpu_percent),
-    caption: `CPU ${cpu != null ? `${cpu}%` : NO_VALUE}`,
-    ariaLabel: cpu != null ? `CPU usage, ${cpu} percent` : 'CPU usage, no data',
+    caption: `CPU ${cpu != null ? `${cpu}%` : NO_VALUE}${temp != null ? ` · ${temp} °C` : ''}`,
+    ariaLabel:
+      cpu != null
+        ? `CPU usage, ${cpu} percent${temp != null ? `, ${temp} degrees Celsius` : ''}`
+        : 'CPU usage, no data',
   }
 }
 
@@ -60,14 +69,17 @@ function gpuGraphs(slots: History['slots'], latest: Sample | null, i: number): G
   }
   const pct = Math.round(gpu.utilisation_percent)
   const watts = gpu.power_watts != null ? Math.round(gpu.power_watts) : null
+  const temp = celsius(gpu.temp_celsius)
   const vramPct = Math.round(percent(gpu.vram_used_bytes, gpu.vram_total_bytes) ?? 0)
   const amounts = `${formatGib(gpu.vram_used_bytes)} / ${formatGib(gpu.vram_total_bytes)} GiB`
   return [
     {
       key: `gpu${i}`,
       values: util,
-      caption: `GPU${i} ${pct}%${watts != null ? ` · ${watts} W` : ''}`,
-      ariaLabel: `GPU ${i} (${gpu.name}) usage, ${pct} percent${watts != null ? `, ${watts} watts` : ''}`,
+      caption: `GPU${i} ${pct}%${watts != null ? ` · ${watts} W` : ''}${temp != null ? ` · ${temp} °C` : ''}`,
+      ariaLabel: `GPU ${i} (${gpu.name}) usage, ${pct} percent${watts != null ? `, ${watts} watts` : ''}${
+        temp != null ? `, ${temp} degrees Celsius` : ''
+      }`,
     },
     {
       key: `vram${i}`,

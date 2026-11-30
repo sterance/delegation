@@ -244,7 +244,9 @@ mod tests {
                 vram_used_bytes: 6 << 30,
                 vram_total_bytes: 8 << 30,
                 power_watts: None,
+                temp_celsius: Some(71.0),
             }],
+            cpu_temp_celsius: Some(54.5),
         }
     }
 
@@ -310,6 +312,9 @@ mod tests {
         };
         assert_eq!(metrics.swap_total_bytes, None);
         assert_eq!(metrics.gpus[0].power_watts, None);
+        // A client from before temperatures were reported.
+        assert_eq!(metrics.cpu_temp_celsius, None);
+        assert_eq!(metrics.gpus[0].temp_celsius, None);
     }
 
     #[test]

@@ -64,15 +64,25 @@ the client, through the server, to the browser.
   between.
 - Replies stream live and can be stopped. A reply survives a browser
   reload.
-- The model picker lists the usable models on the clients you can use,
-  grouped by client. "Loading model…" shows while a client loads one.
+- The model picker has three sections: Auto, each model on any client
+  you can use, and each client with its models. "Loading model…" shows
+  while a client loads one.
 - Long conversations are trimmed from the oldest turns to fit the model's
   context. The newest message is always kept.
 
+**Jobs**
+- Every chat reply is a job in a queue kept in the database, so a server
+  restart doesn't lose it.
+- A reply goes to one client, to any client in your pool with the model,
+  or to Auto: the most capable model on your priority list that a free
+  client offers.
+- If its client disconnects, goes quiet or is lost to a restart, the job
+  is re-queued and runs again, up to `JOB_MAX_ATTEMPTS` times.
+- The dashboard's Jobs page shows active and recent jobs and their
+  attempts. [`server/JOBS.md`](server/JOBS.md) has the details.
+
 Not built yet:
 - lending a client to other users
-- a shared job queue ("any client with this model")
-- picking models automatically
 - ROCm, SYCL and Metal builds (AMD and Intel GPUs use Vulkan)
 - choosing which GPUs a multi-GPU machine uses
 
@@ -246,7 +256,7 @@ install something. It has no analytics or telemetry of its own.
 What a client sends to its server:
 - its hostname and operating system
 - a hardware report (CPU, memory, GPUs, disks)
-- live usage (CPU, memory, swap and GPU load)
+- live usage (CPU, memory, swap and GPU load, and CPU and GPU temperatures)
 - the list of models it has installed, and download progress
 - the replies its models generate to the chat messages the server sends it
 

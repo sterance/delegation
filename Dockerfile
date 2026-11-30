@@ -122,6 +122,12 @@ ENV FRONTEND_DIR=/app/frontend/dist
 # container recreation starts with a totally empty client registry.
 VOLUME /app/data
 ENV DB_PATH=/app/data/delegation.db
+# SQLite's temp files (big sorts, VACUUM) go to the first of /var/tmp,
+# /usr/tmp and /tmp it can write to, which in this image is /var/tmp, on
+# disk. Point it at /tmp, which the deploy mounts as a tmpfs to save the
+# SD card. Without that mount /tmp is an ordinary directory, so nothing
+# breaks.
+ENV SQLITE_TMPDIR=/tmp
 WORKDIR /app
 
 EXPOSE 7070

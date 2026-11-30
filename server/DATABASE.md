@@ -196,6 +196,22 @@ while the server runs. With no file name, it writes
 docker exec delegation delegation-server backup
 ```
 
+**Scheduled backups.** The server also makes the same copy by itself,
+every `DB_BACKUP_INTERVAL_HOURS` (default 24; 0 turns it off). It writes
+them to `DB_BACKUP_DIR` (default `backups/` next to the database,
+`/app/data/backups` in the Docker image) as
+`delegation-scheduled-<UTC time>.db`, and keeps the newest
+`DB_BACKUP_KEEP` (default 7). The first one comes one interval after
+start, not at start, so a server stuck restarting doesn't fill the disk.
+Each is written under a temporary name and renamed when it's complete. A
+failed backup is logged and tried again at the next interval. Only
+`delegation-scheduled-*` files are counted and deleted: manual and
+pre-migration backups are left alone.
+
+For an off-site copy, back up `DB_BACKUP_DIR` (on the server,
+`/opt/apps/delegation/data/backups`) and exclude the live
+`delegation.db`, `delegation.db-wal` and `delegation.db-shm`.
+
 Don't copy `delegation.db` itself while the server is running. The copy
 can catch the file half-written, and recent writes may still be in
 `delegation.db-wal`.

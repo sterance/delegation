@@ -8,6 +8,7 @@
 //! metrics if the newest sample is too old.
 
 use log::info;
+use nvml_wrapper::enum_wrappers::device::TemperatureSensor;
 use nvml_wrapper::Nvml;
 use protocol::{GpuMetrics, Metrics};
 use std::collections::HashSet;
@@ -15,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
-use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
+use sysinfo::{Components, CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
 /// One reading, without the timing that turns it into tick `Metrics`.
 #[derive(Debug, Clone, PartialEq)]
@@ -26,6 +27,7 @@ pub struct Reading {
     pub swap_total_bytes: Option<u64>,
     pub swap_used_bytes: Option<u64>,
     pub gpus: Vec<GpuMetrics>,
+    pub cpu_temp_celsius: Option<f32>,
 }
 
 /// Where readings come from: the real machine, or a stand-in in tests.
@@ -121,6 +123,7 @@ fn metrics_from(snapshot: Option<&Snapshot>, now: Instant, max_age: Duration) ->
         swap_total_bytes: r.swap_total_bytes,
         swap_used_bytes: r.swap_used_bytes,
         gpus: r.gpus,
+        cpu_temp_celsius: r.cpu_temp_celsius,
     })
 }
 
@@ -168,6 +171,46 @@ fn run(weak: Weak<Shared>, mut source: impl Source) {
     }
 }
 
+/// Sensor labels (matched case-insensitively, anywhere in sysinfo's label,
+/// which starts with the hwmon chip name) that measure the CPU itself:
+/// Intel's package sensor, AMD's Tctl/Tdie, and the chips that only carry
+/// CPU sensors. `cpu_thermal` is a Raspberry Pi.
+const CPU_SENSORS: [&str; 7] = [
+    "package id",
+    "tctl",
+    "tdie",
+    "cpu",
+    "coretemp",
+    "k10temp",
+    "cpu_thermal",
+];
+
+/// The hottest plausible CPU sensor, as (label, °C). Only sensors that are
+/// clearly the CPU count: falling back to any sensor would report a disk or
+/// the chipset as the CPU.
+fn cpu_sensor<'a>(components: &[(&'a str, f32)]) -> Option<(&'a str, f32)> {
+    components
+        .iter()
+        .filter(|(_, celsius)| celsius.is_finite() && (-40.0..=150.0).contains(celsius))
+        .filter(|(label, _)| {
+            let label = label.to_lowercase();
+            CPU_SENSORS.iter().any(|name| label.contains(name))
+        })
+        .copied()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+fn cpu_temp(components: &[(&str, f32)]) -> Option<f32> {
+    cpu_sensor(components).map(|(_, celsius)| celsius)
+}
+
+fn temperatures(components: &Components) -> Vec<(&str, f32)> {
+    components
+        .iter()
+        .filter_map(|c| Some((c.label(), c.temperature()?)))
+        .collect()
+}
+
 /// CPU and RAM through sysinfo, NVIDIA GPUs through NVML.
 struct SystemSource {
     /// Created with a first CPU reading, so CPU % (the difference between
@@ -177,6 +220,10 @@ struct SystemSource {
     /// rather than empty numbers): no CPU/RAM readings, GPUs still reported.
     system: Option<System>,
     nvml: Option<Nvml>,
+    /// Kept rather than rebuilt each reading: listing the sensors is slow
+    /// (WMI on Windows), refreshing them isn't. None if sysinfo can't list
+    /// them on this OS.
+    components: Option<Components>,
     /// (GPU index, query) pairs whose failure has been logged, so a broken
     /// query logs once rather than every reading.
     logged: HashSet<(u32, &'static str)>,
@@ -205,9 +252,16 @@ impl SystemSource {
                 None
             }
         };
+        let components = Components::new_with_refreshed_list().ok();
+        // Said once, so "why is there no temperature" has an answer in the log.
+        match components.as_ref().and_then(|c| cpu_sensor(&temperatures(c))) {
+            Some((label, _)) => info!(target: "metrics", "CPU temperature: {label}"),
+            None => info!(target: "metrics", "no CPU temperature sensor found"),
+        }
         SystemSource {
             system,
             nvml,
+            components,
             logged: HashSet::new(),
         }
     }
@@ -242,6 +296,8 @@ impl SystemSource {
                     // Unsupported on many cards (and any error here) is just
                     // "no power reading", not a failed sample.
                     power_watts: device.power_usage().ok().map(|milliwatts| milliwatts as f32 / 1000.0),
+                    // Same as power: a failure is just "no reading".
+                    temp_celsius: device.temperature(TemperatureSensor::Gpu).ok().map(|c| c as f32),
                 })
             })
             .collect()
@@ -265,6 +321,10 @@ impl Source for SystemSource {
         if !cpu.is_finite() {
             return None;
         }
+        let cpu_temp_celsius = self.components.as_mut().and_then(|components| {
+            components.refresh(false);
+            cpu_temp(&temperatures(components))
+        });
         Some(Reading {
             cpu_percent: cpu.clamp(0.0, 100.0),
             ram_total_bytes: system.total_memory(),
@@ -272,6 +332,7 @@ impl Source for SystemSource {
             swap_total_bytes: Some(system.total_swap()),
             swap_used_bytes: Some(system.used_swap().min(system.total_swap())),
             gpus: self.gpus(),
+            cpu_temp_celsius,
         })
     }
 }
@@ -288,7 +349,53 @@ mod tests {
             swap_total_bytes: Some(0),
             swap_used_bytes: Some(0),
             gpus: vec![],
+            cpu_temp_celsius: None,
         }
+    }
+
+    #[test]
+    fn cpu_temp_takes_the_hottest_cpu_sensor() {
+        // An Intel desktop: package and cores from coretemp, plus others.
+        let intel = [
+            ("coretemp Package id 0", 61.0),
+            ("coretemp Core 0", 58.0),
+            ("coretemp Core 3", 64.0),
+            ("nvme Composite", 70.0),
+            ("acpitz temp1", 27.8),
+        ];
+        assert_eq!(cpu_temp(&intel), Some(64.0));
+        assert_eq!(cpu_sensor(&intel).map(|(label, _)| label), Some("coretemp Core 3"));
+        // AMD: k10temp's Tctl and Tdie, in any case.
+        assert_eq!(cpu_temp(&[("k10temp TCTL", 48.5), ("k10temp tdie", 45.0)]), Some(48.5));
+        // A Raspberry Pi.
+        assert_eq!(cpu_temp(&[("cpu_thermal temp1", 52.1)]), Some(52.1));
+        // Windows-style labels.
+        assert_eq!(cpu_temp(&[("CPU", 40.0)]), Some(40.0));
+    }
+
+    #[test]
+    fn cpu_temp_never_guesses_from_other_sensors() {
+        assert_eq!(cpu_temp(&[]), None);
+        assert_eq!(
+            cpu_temp(&[("nvme Composite", 45.0), ("acpitz temp1", 30.0), ("amdgpu edge", 60.0)]),
+            None
+        );
+    }
+
+    #[test]
+    fn cpu_temp_drops_impossible_readings() {
+        let sensors = [
+            ("coretemp Package id 0", f32::NAN),
+            ("coretemp Core 0", f32::INFINITY),
+            ("coretemp Core 1", 255.0),
+            ("coretemp Core 2", -128.0),
+            ("coretemp Core 3", 50.0),
+        ];
+        assert_eq!(cpu_temp(&sensors), Some(50.0));
+        assert_eq!(cpu_temp(&sensors[..4]), None);
+        // The edges of the range are kept.
+        assert_eq!(cpu_temp(&[("Tctl", 150.0)]), Some(150.0));
+        assert_eq!(cpu_temp(&[("Tctl", -40.0)]), Some(-40.0));
     }
 
     #[test]
@@ -365,5 +472,9 @@ mod tests {
         assert!((0.0..=100.0).contains(&r.cpu_percent));
         assert!(r.ram_total_bytes > 0);
         assert!(r.ram_available_bytes <= r.ram_total_bytes);
+        // Present or not depending on the machine, but never out of range.
+        if let Some(celsius) = r.cpu_temp_celsius {
+            assert!((-40.0..=150.0).contains(&celsius), "{celsius}");
+        }
     }
 }

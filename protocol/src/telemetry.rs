@@ -35,6 +35,10 @@ pub struct Metrics {
     pub swap_used_bytes: Option<u64>,
     /// Empty when the machine has no supported (NVIDIA) GPU.
     pub gpus: Vec<GpuMetrics>,
+    /// The hottest CPU package or die sensor. `None` when there's no
+    /// readable one (usual on Windows), or from a client that predates it.
+    #[serde(default)]
+    pub cpu_temp_celsius: Option<f32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -45,6 +49,10 @@ pub struct GpuMetrics {
     pub vram_total_bytes: u64,
     /// `None` if the driver doesn't report power for this GPU.
     pub power_watts: Option<f32>,
+    /// GPU core temperature. `None` if the driver doesn't report it, or
+    /// from a client that predates it.
+    #[serde(default)]
+    pub temp_celsius: Option<f32>,
 }
 
 /// The client-behaviour values from the server's `config.env`, pushed in

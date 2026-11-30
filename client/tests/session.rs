@@ -73,6 +73,7 @@ impl Source for StallsAfterFirst {
             swap_total_bytes: None,
             swap_used_bytes: None,
             gpus: vec![],
+            cpu_temp_celsius: None,
         })
     }
 }
