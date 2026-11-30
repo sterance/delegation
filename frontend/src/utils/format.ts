@@ -1,7 +1,7 @@
 // Display formatting for the hardware specs clients report. The server
 // passes raw units through untouched; everything human-readable is here.
 
-import type { CatalogEntry, Cpu, Disk, Gpu, HardwareSpecs, Memory } from '../api'
+import type { Avx512, CatalogEntry, Cpu, Disk, Gpu, HardwareSpecs, Memory } from '../api'
 
 export const MISSING = '—'
 
@@ -124,6 +124,23 @@ export function formatCpu(cpu: Cpu | null): string {
         ? `${cpu.logical_cores} threads`
         : null
   return joinParts([cpu.model && cleanCpuModel(cpu.model), cpu.max_mhz != null && formatMhz(cpu.max_mhz), cores])
+}
+
+/** The AVX-512 row: its text, and an explanation for the hover. */
+export function formatAvx512(avx512: Avx512): { value: string; title: string } {
+  switch (avx512) {
+    case 'enabled':
+      return { value: 'Enabled', title: 'The CPU has AVX-512 and the OS has enabled it.' }
+    case 'disabled_by_os':
+      return {
+        value: 'Disabled by the OS',
+        title:
+          "The CPU has AVX-512 but the OS hasn't enabled it, so llama.cpp runs its slower non-AVX-512 CPU code. " +
+          'On Windows, check `bcdedit /enum {current}` for xsavedisable or xsavepolicy.',
+      }
+    case 'unsupported':
+      return { value: 'Not supported', title: "The CPU doesn't have AVX-512." }
+  }
 }
 
 /** "64 GB DDR5-6000 (2 modules)" */

@@ -17,6 +17,7 @@
 //! to load a model, is marked failed and skipped until the client restarts
 //! or the server selects it again.
 
+use super::cpu_backends;
 use super::diag;
 use super::select;
 use super::store::{self, Download, FreeSpaceFn, PullError};
@@ -528,6 +529,7 @@ impl Runtime {
                 result?
             }
         };
+        guard_cpu_backends(&exe, variant);
         if variant == "cpu" {
             check_cpu_build(&exe);
         }
@@ -550,6 +552,7 @@ impl Runtime {
         }
         let _one_at_a_time = self.install.lock().unwrap_or_else(|e| e.into_inner());
         let Some(exe) = self.server_exe(&variant) else { return };
+        guard_cpu_backends(&exe, &variant);
         match probe(&exe, &variant) {
             Ok(devices) => {
                 info!(target: "runtime", "llama.cpp {variant} sees: {}", devices.join(", "));
@@ -794,6 +797,27 @@ pub fn probe(exe: &Path, variant: &str) -> Result<Vec<String>, String> {
         ));
     }
     Ok(devices)
+}
+
+/// Hides the build's CPU backend libraries that the OS can't run (see
+/// `cpu_backends.rs`), and says so once per variant.
+fn guard_cpu_backends(exe: &Path, variant: &str) {
+    static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let Some(dir) = exe.parent() else { return };
+    let disabled = cpu_backends::guard(dir, cpu_backends::Usable::here());
+    if disabled.is_empty() {
+        return;
+    }
+    let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    if !logged.iter().any(|v| v == variant) {
+        logged.push(variant.to_string());
+        warn!(
+            target: "runtime",
+            "llama.cpp {variant}: disabled the CPU backends needing instructions the OS hasn't enabled (AVX-512 \
+             or AVX): {}; llama.cpp uses the best of the rest",
+            disabled.join(", ")
+        );
+    }
 }
 
 /// Diagnostics only: runs the CPU build's `--list-devices` once per client
