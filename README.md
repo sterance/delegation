@@ -126,7 +126,7 @@ Not built yet:
 
 The server reads all its settings from `config.env`. Clients have no
 config file of their own: the server sends them its settings when they
-connect. Rust is pinned in `rust-toolchain.toml` (1.99.1).
+connect. Rust is pinned in `rust-toolchain.toml` (1.100.1).
 
 ## Running the server
 

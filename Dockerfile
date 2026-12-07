@@ -26,7 +26,7 @@ RUN npm run build
 # `cargo build`, which needs a C compiler — build-essential provides that.
 # The runtime images need nothing extra: bundled SQLite is statically
 # linked into the server binary, so there's no system SQLite dependency.
-FROM rust:1.99.1-slim-trixie AS chef
+FROM rust:1.100.1-slim-trixie AS chef
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
     && rm -rf /var/lib/apt/lists/*
 # cargo-chef splits the build in two layers: the dependencies (cached by
