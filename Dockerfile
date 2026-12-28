@@ -32,7 +32,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends build-essential
 # cargo-chef splits the build in two layers: the dependencies (cached by
 # CI until Cargo.lock or a Cargo.toml changes) and then this workspace's own
 # crates. Without it every commit recompiled all ~500 crates.
-RUN cargo install cargo-chef --locked --version 0.1.78
+RUN cargo install cargo-chef --locked --version 0.1.79
 WORKDIR /build
 
 # The recipe is the workspace's manifests and lockfile, without the source.
